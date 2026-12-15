@@ -283,8 +283,12 @@ async function startServer() {
         res.status(400).json({results: {}});
         return;
       }
-      const unique = [...new Set(hosts.filter((h): h is string => typeof h === 'string' && h.trim().length > 0))].slice(0, 40);
+      const unique = [
+        ...new Set(hosts.filter((h): h is string => typeof h === 'string' && h.trim().length > 0)),
+      ].slice(0, 120);
       const results: Record<string, string> = {};
+      const hostToIp = new Map<string, string>();
+      const uniqueIps = new Set<string>();
 
       await Promise.all(
         unique.map(async (host) => {
@@ -297,23 +301,49 @@ async function startServer() {
               targetIp = lookedUp.address;
             }
             if (isStrictPrivateIpForHttp(targetIp)) return;
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 3000);
-            const r = await fetch(`http://ip-api.com/json/${encodeURIComponent(targetIp)}?fields=status,countryCode`, {
-              signal: controller.signal,
-            });
-            clearTimeout(timer);
-            if (r.ok) {
-              const data = (await r.json()) as {status?: string; countryCode?: string};
-              if (data.status === 'success' && data.countryCode) {
-                results[host] = data.countryCode.toUpperCase();
-              }
-            }
+            hostToIp.set(host, targetIp);
+            uniqueIps.add(targetIp);
           } catch {
-            // Ignore GeoIP failures gracefully
+            // Ignore unresolvable hosts
           }
         })
       );
+
+      const ipList = [...uniqueIps];
+      const ipToCountry = new Map<string, string>();
+      for (let i = 0; i < ipList.length; i += 100) {
+        const chunk = ipList.slice(i, i + 100);
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 5000);
+          const r = await fetch('http://ip-api.com/batch?fields=query,status,countryCode', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(chunk),
+            signal: controller.signal,
+          });
+          clearTimeout(timer);
+          if (r.ok) {
+            const arr = (await r.json()) as Array<{
+              query?: string;
+              status?: string;
+              countryCode?: string;
+            }>;
+            for (const item of arr) {
+              if (item.status === 'success' && item.query && item.countryCode) {
+                ipToCountry.set(item.query, item.countryCode.toUpperCase());
+              }
+            }
+          }
+        } catch {
+          // Ignore batch lookup failures
+        }
+      }
+
+      for (const [host, ip] of hostToIp.entries()) {
+        const cc = ipToCountry.get(ip);
+        if (cc) results[host] = cc;
+      }
 
       res.json({results});
     } catch {

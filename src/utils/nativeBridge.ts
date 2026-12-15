@@ -6,6 +6,7 @@ export interface NativeVpnEvent {
   configId: string | null;
   wgFallbackToDns: boolean;
   activeDnsUsed: string | null;
+  exitCountryCode?: string | null;
   rxBytes: number;
   txBytes: number;
   rxSpeedBps: number;

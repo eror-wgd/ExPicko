@@ -17,14 +17,21 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.util.concurrent.TimeUnit
 
 class ExPickoVpnService : VpnService() {
 
@@ -37,8 +44,11 @@ class ExPickoVpnService : VpnService() {
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val engineMutex = Mutex()
+    private val engineLock = Any()
     private var activeJob: Job? = null
     private var statsJob: Job? = null
+    private var exitGeoJob: Job? = null
 
     private var tunPfd: ParcelFileDescriptor? = null
     private var coreController: CoreController? = null
@@ -47,6 +57,8 @@ class ExPickoVpnService : VpnService() {
     private var dnsLoop: LocalDnsTunnelLoop? = null
 
     private var currentConfigId: String? = null
+    @Volatile
+    private var detectedExitCountry: String? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -56,9 +68,14 @@ class ExPickoVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopAllEngines()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                activeJob?.cancel()
+                serviceScope.launch {
+                    engineMutex.withLock {
+                        stopAllEngines()
+                    }
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
                 return START_NOT_STICKY
             }
             ACTION_START -> {
@@ -66,7 +83,9 @@ class ExPickoVpnService : VpnService() {
                 startForegroundCompat("ExPickoVPN", "Connecting...")
                 activeJob?.cancel()
                 activeJob = serviceScope.launch {
-                    handleStart(payloadRaw)
+                    engineMutex.withLock {
+                        handleStart(payloadRaw)
+                    }
                 }
                 return START_STICKY
             }
@@ -75,19 +94,26 @@ class ExPickoVpnService : VpnService() {
     }
 
     override fun onRevoke() {
-        stopAllEngines()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        activeJob?.cancel()
+        serviceScope.launch {
+            engineMutex.withLock {
+                stopAllEngines()
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
         super.onRevoke()
     }
 
     override fun onDestroy() {
+        activeJob?.cancel()
         stopAllEngines()
         super.onDestroy()
     }
 
     private suspend fun handleStart(payloadRaw: String) {
         stopAllEngines(emitDisconnected = false)
+        detectedExitCountry = null
 
         val payload = try {
             JSONObject(payloadRaw)
@@ -245,10 +271,60 @@ class ExPickoVpnService : VpnService() {
                 status = "connected",
                 configId = configId,
                 wgFallbackToDns = false,
-                activeDnsUsed = vpnDns
+                activeDnsUsed = vpnDns,
+                exitCountryCode = detectedExitCountry
             )
         )
+        startXrayExitCountryProbe(configId, socksPort)
         startXrayStatsLoop(configId, vpnDns)
+    }
+
+    private fun startXrayExitCountryProbe(configId: String, socksPort: Int) {
+        exitGeoJob?.cancel()
+        exitGeoJob = serviceScope.launch {
+            delay(500)
+            val cc = queryExitCountryOverSocks(socksPort) ?: return@launch
+            if (currentConfigId == configId && isActive) {
+                detectedExitCountry = cc
+                val cur = VpnStateHolder.snapshot
+                if (cur.status == "connected" && cur.configId == configId) {
+                    VpnStateHolder.update(cur.copy(exitCountryCode = cc))
+                }
+            }
+        }
+    }
+
+    private fun queryExitCountryOverSocks(socksPort: Int): String? {
+        return try {
+            val client = OkHttpClient.Builder()
+                .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", socksPort)))
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(5, TimeUnit.SECONDS)
+                .build()
+
+            for (probeUrl in listOf(
+                "https://api.country.is/",
+                "http://ip-api.com/json/?fields=status,countryCode"
+            )) {
+                try {
+                    val req = Request.Builder().url(probeUrl).build()
+                    client.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val body = resp.body?.string() ?: return@use
+                            val j = JSONObject(body)
+                            val cc = (j.optString("country").ifBlank { j.optString("countryCode") })
+                                .trim()
+                                .uppercase()
+                            if (cc.length == 2 && cc != "ZZ") return cc
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun startXrayStatsLoop(configId: String, vpnDns: String) {
@@ -282,6 +358,7 @@ class ExPickoVpnService : VpnService() {
                         configId = configId,
                         wgFallbackToDns = false,
                         activeDnsUsed = vpnDns,
+                        exitCountryCode = detectedExitCountry,
                         rxBytes = totalRx,
                         txBytes = totalTx,
                         rxSpeedBps = rxSpeed,
@@ -481,40 +558,50 @@ class ExPickoVpnService : VpnService() {
     }
 
     private fun stopAllEngines(emitDisconnected: Boolean = true) {
-        statsJob?.cancel()
-        statsJob = null
+        synchronized(engineLock) {
+            statsJob?.cancel()
+            statsJob = null
+            exitGeoJob?.cancel()
+            exitGeoJob = null
+            detectedExitCountry = null
 
-        try {
-            dnsLoop?.stop()
-        } catch (_: Exception) {
-        }
-        dnsLoop = null
+            try {
+                dnsLoop?.stop()
+            } catch (_: Exception) {
+            }
+            dnsLoop = null
 
-        try {
-            wgManager?.stop()
-        } catch (_: Exception) {
-        }
-        wgManager = null
+            try {
+                wgManager?.stop()
+            } catch (_: Exception) {
+            }
+            wgManager = null
 
-        if (useHevTunActive) {
-            HevTProxyBridge.stop()
-            useHevTunActive = false
-        }
+            val hadHev = useHevTunActive
+            if (hadHev) {
+                HevTProxyBridge.stop()
+                useHevTunActive = false
+                try {
+                    Thread.sleep(80)
+                } catch (_: Exception) {
+                }
+            }
 
-        try {
-            coreController?.stopLoop()
-        } catch (_: Exception) {
-        }
-        coreController = null
+            try {
+                coreController?.stopLoop()
+            } catch (_: Exception) {
+            }
+            coreController = null
 
-        try {
-            tunPfd?.close()
-        } catch (_: Exception) {
-        }
-        tunPfd = null
+            try {
+                tunPfd?.close()
+            } catch (_: Exception) {
+            }
+            tunPfd = null
 
-        if (emitDisconnected) {
-            VpnStateHolder.update(VpnSnapshot(status = "disconnected", configId = null))
+            if (emitDisconnected) {
+                VpnStateHolder.update(VpnSnapshot(status = "disconnected", configId = null))
+            }
         }
     }
 

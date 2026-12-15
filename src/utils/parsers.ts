@@ -1,5 +1,5 @@
 import type {DnsData, VpnConfig, WireGuardData, WireGuardPeer} from '../types/vpn.ts';
-import {detectCountryFromText, normalizeCountryCode} from './countries.ts';
+import {normalizeCountryCode} from './countries.ts';
 import {deriveWireGuardPublicKey} from './cryptoWireguard.ts';
 
 export type ParseResult =
@@ -339,13 +339,13 @@ export function parseV2rayUri(line: string, subscriptionId?: string, subscriptio
       const host = url.hostname.replace(/^\[|\]$/g, '');
       const port = parseInt(url.port || '443', 10) || 443;
       const remark = decodeURIComponent(url.hash.replace(/^#/, '')).trim() || `${host}:${port}`;
-      const countryCode = detectCountryFromText(remark, host);
       return {
         id: makeId(),
         name: remark,
         protocol: 'VLESS',
         category: 'v2ray',
-        countryCode,
+        countryCode: 'ZZ',
+        countryVerifiedByIp: false,
         secret: false,
         subscriptionId,
         subscriptionName,
@@ -361,13 +361,13 @@ export function parseV2rayUri(line: string, subscriptionId?: string, subscriptio
       const host = url.hostname.replace(/^\[|\]$/g, '');
       const port = parseInt(url.port || '443', 10) || 443;
       const remark = decodeURIComponent(url.hash.replace(/^#/, '')).trim() || `${host}:${port}`;
-      const countryCode = detectCountryFromText(remark, host);
       return {
         id: makeId(),
         name: remark,
         protocol: 'Trojan',
         category: 'v2ray',
-        countryCode,
+        countryCode: 'ZZ',
+        countryVerifiedByIp: false,
         secret: false,
         subscriptionId,
         subscriptionName,
@@ -387,13 +387,13 @@ export function parseV2rayUri(line: string, subscriptionId?: string, subscriptio
       const port = typeof obj.port === 'number' ? obj.port : parseInt(String(obj.port || '443'), 10) || 443;
       if (!host) return null;
       const remark = (obj.ps || '').trim() || `${host}:${port}`;
-      const countryCode = detectCountryFromText(remark, host);
       return {
         id: makeId(),
         name: remark,
         protocol: 'VMess',
         category: 'v2ray',
-        countryCode,
+        countryCode: 'ZZ',
+        countryVerifiedByIp: false,
         secret: false,
         subscriptionId,
         subscriptionName,
@@ -456,11 +456,6 @@ export function parseJsonConfigText(text: string, customName?: string, subscript
       (typeof parsed.remark === 'string' && parsed.remark.trim()) ||
       `JSON ${host}`;
 
-    const explicitCountry =
-      typeof parsed.country === 'string'
-        ? normalizeCountryCode(parsed.country)
-        : detectCountryFromText(remark, host);
-
     return {
       ok: true,
       configs: [
@@ -469,7 +464,8 @@ export function parseJsonConfigText(text: string, customName?: string, subscript
           name: remark,
           protocol: 'Json',
           category: 'json',
-          countryCode: explicitCountry,
+          countryCode: 'ZZ',
+          countryVerifiedByIp: false,
           secret: false,
           subscriptionId,
           subscriptionName,

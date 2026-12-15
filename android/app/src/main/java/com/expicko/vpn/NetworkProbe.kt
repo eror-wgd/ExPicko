@@ -24,6 +24,8 @@ object NetworkProbe {
         .readTimeout(10, TimeUnit.SECONDS)
         .build()
 
+    private val xrayPingSemaphore = java.util.concurrent.Semaphore(2)
+
     fun ensureXrayInit(context: Context) {
         if (xrayInited) return
         synchronized(this) {
@@ -94,11 +96,16 @@ object NetworkProbe {
                     ensureXrayInit(context)
                     val xrayJson = req.optString("xrayJson")
                     val delay = if (xrayJson.isNotBlank()) {
+                        var measured = -1L
                         try {
-                            Libv2ray.measureOutboundDelay(xrayJson, "https://www.gstatic.com/generate_204")
+                            xrayPingSemaphore.acquire()
+                            measured = Libv2ray.measureOutboundDelay(xrayJson, "https://www.gstatic.com/generate_204")
                         } catch (_: Exception) {
-                            -1L
+                            measured = -1L
+                        } finally {
+                            xrayPingSemaphore.release()
                         }
+                        measured
                     } else -1L
                     if (delay > 0) {
                         out.put("ok", true)
@@ -152,26 +159,70 @@ object NetworkProbe {
         val out = JSONObject()
         try {
             val arr = JSONArray(hostsJson)
-            for (i in 0 until minOf(arr.length(), 30)) {
+            val hostToIp = mutableMapOf<String, String>()
+            val uniqueIps = LinkedHashSet<String>()
+            for (i in 0 until minOf(arr.length(), 150)) {
                 val host = arr.optString(i).trim()
-                if (host.isEmpty()) continue
+                if (host.isEmpty() || hostToIp.containsKey(host)) continue
                 try {
                     val ip = InetAddress.getByName(host).hostAddress ?: continue
+                    hostToIp[host] = ip
+                    uniqueIps.add(ip)
+                } catch (_: Exception) {
+                }
+            }
+
+            val ipToCountry = mutableMapOf<String, String>()
+            val ipChunks = uniqueIps.toList().chunked(100)
+            for (chunk in ipChunks) {
+                try {
+                    val batchBody = JSONArray()
+                    for (ip in chunk) batchBody.put(ip)
                     val req = Request.Builder()
-                        .url("http://ip-api.com/json/$ip?fields=status,countryCode")
+                        .url("http://ip-api.com/batch?fields=query,status,countryCode")
+                        .post(batchBody.toString().toRequestBody("application/json".toMediaType()))
                         .build()
                     httpClient.newCall(req).execute().use { resp ->
                         if (resp.isSuccessful) {
                             val body = resp.body?.string() ?: return@use
-                            val j = JSONObject(body)
-                            if (j.optString("status") == "success") {
-                                val cc = j.optString("countryCode").uppercase()
-                                if (cc.length == 2) out.put(host, cc)
+                            val resArr = JSONArray(body)
+                            for (j in 0 until resArr.length()) {
+                                val item = resArr.optJSONObject(j) ?: continue
+                                if (item.optString("status") == "success") {
+                                    val q = item.optString("query")
+                                    val cc = item.optString("countryCode").uppercase()
+                                    if (q.isNotEmpty() && cc.length == 2) {
+                                        ipToCountry[q] = cc
+                                    }
+                                }
                             }
                         }
                     }
                 } catch (_: Exception) {
                 }
+            }
+
+            // Fallback via ipwho.is for any unresolved IP
+            for (ip in uniqueIps) {
+                if (ipToCountry.containsKey(ip)) continue
+                try {
+                    val req = Request.Builder().url("https://ipwho.is/$ip").build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val j = JSONObject(resp.body?.string() ?: return@use)
+                            if (j.optBoolean("success", false)) {
+                                val cc = j.optString("country_code").uppercase()
+                                if (cc.length == 2) ipToCountry[ip] = cc
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            for ((host, ip) in hostToIp) {
+                val cc = ipToCountry[ip]
+                if (cc != null) out.put(host, cc)
             }
         } catch (_: Exception) {
         }

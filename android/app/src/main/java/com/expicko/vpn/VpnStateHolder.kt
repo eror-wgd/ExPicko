@@ -7,6 +7,7 @@ data class VpnSnapshot(
     val configId: String? = null,
     val wgFallbackToDns: Boolean = false,
     val activeDnsUsed: String? = null,
+    val exitCountryCode: String? = null,
     val rxBytes: Long = 0L,
     val txBytes: Long = 0L,
     val rxSpeedBps: Long = 0L,
@@ -20,6 +21,7 @@ data class VpnSnapshot(
         if (configId != null) obj.put("configId", configId) else obj.put("configId", JSONObject.NULL)
         obj.put("wgFallbackToDns", wgFallbackToDns)
         if (activeDnsUsed != null) obj.put("activeDnsUsed", activeDnsUsed) else obj.put("activeDnsUsed", JSONObject.NULL)
+        if (exitCountryCode != null) obj.put("exitCountryCode", exitCountryCode) else obj.put("exitCountryCode", JSONObject.NULL)
         obj.put("rxBytes", rxBytes)
         obj.put("txBytes", txBytes)
         obj.put("rxSpeedBps", rxSpeedBps)
@@ -39,6 +41,7 @@ object VpnStateHolder {
     var listener: ((VpnSnapshot) -> Unit)? = null
 
     fun update(next: VpnSnapshot) {
+        if (snapshot == next) return
         snapshot = next
         listener?.invoke(next)
     }

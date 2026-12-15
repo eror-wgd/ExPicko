@@ -179,6 +179,176 @@ function buildOutboundFromUri(cfg: VpnConfig, settings: V2raySettings): Record<s
   };
 }
 
+const PRIVATE_IP_CIDRS = [
+  '10.0.0.0/8',
+  '172.16.0.0/12',
+  '192.168.0.0/16',
+  '127.0.0.0/8',
+  '169.254.0.0/16',
+  'fc00::/7',
+  'fe80::/10',
+];
+
+function sanitizeGeodataEntries(entries: unknown, kind: 'ip' | 'domain'): string[] {
+  if (!Array.isArray(entries)) return [];
+  const out: string[] = [];
+  for (const raw of entries) {
+    if (typeof raw !== 'string') continue;
+    const item = raw.trim();
+    if (!item) continue;
+
+    if (item.startsWith('ext:')) {
+      const rest = item.slice(4);
+      const colonIdx = rest.lastIndexOf(':');
+      if (colonIdx <= 0) continue;
+      const file = rest.slice(0, colonIdx).toLowerCase();
+      const tag = rest.slice(colonIdx + 1).trim();
+      if (!tag) continue;
+
+      if (kind === 'ip' && (file.includes('geoip') || tag.toLowerCase() === 'private')) {
+        if (tag.toLowerCase() === 'private') {
+          out.push(...PRIVATE_IP_CIDRS);
+          continue;
+        }
+        if (file === 'geoip.dat' || file.includes('cn') || file.includes('ir')) {
+          out.push(`geoip:${tag}`);
+          continue;
+        }
+      }
+      if (kind === 'domain' && (file.includes('geosite') || file === 'iran.dat')) {
+        if (
+          file === 'geosite.dat' ||
+          ['ir', 'cn', 'private', 'category-ads-all', 'google'].includes(tag.toLowerCase())
+        ) {
+          out.push(`geosite:${tag}`);
+          continue;
+        }
+      }
+      // Drop unbundled custom ext:*.dat:* entries so Xray does not fail with file not found
+      continue;
+    }
+
+    if (kind === 'ip' && item.toLowerCase() === 'geoip:private') {
+      out.push(...PRIVATE_IP_CIDRS);
+      continue;
+    }
+
+    out.push(item);
+  }
+  return [...new Set(out)];
+}
+
+function sanitizeCustomXrayJson(
+  custom: Record<string, unknown>,
+  inbounds: Array<Record<string, unknown>>,
+  settings: V2raySettings
+): Record<string, unknown> {
+  const targetSocksPort = settings.socksPort || 10808;
+  const removedTags = new Set<string>();
+
+  const customInbounds = Array.isArray(custom.inbounds)
+    ? (custom.inbounds as Array<Record<string, unknown>>).filter((ib) => {
+        const proto = String(ib.protocol || '').toLowerCase();
+        const conflict = proto === 'socks' || proto === 'tun' || ib.port === targetSocksPort;
+        if (conflict && typeof ib.tag === 'string' && ib.tag.trim()) {
+          removedTags.add(ib.tag.trim());
+        }
+        return !conflict;
+      })
+    : [];
+
+  // Sanitize routing rules against missing ext:*.dat files and remap removed inboundTags
+  let routingObj: Record<string, unknown> | undefined =
+    custom.routing && typeof custom.routing === 'object'
+      ? {...(custom.routing as Record<string, unknown>)}
+      : undefined;
+
+  if (routingObj && Array.isArray(routingObj.rules)) {
+    const cleanRules: Array<Record<string, unknown>> = [];
+    for (const rawRule of routingObj.rules) {
+      if (!rawRule || typeof rawRule !== 'object') continue;
+      const rule = {...(rawRule as Record<string, unknown>)};
+
+      if ('ip' in rule) {
+        const cleanIp = sanitizeGeodataEntries(rule.ip, 'ip');
+        if (cleanIp.length > 0) rule.ip = cleanIp;
+        else delete rule.ip;
+      }
+      if ('domain' in rule) {
+        const cleanDomain = sanitizeGeodataEntries(rule.domain, 'domain');
+        if (cleanDomain.length > 0) rule.domain = cleanDomain;
+        else delete rule.domain;
+      }
+      if ('source' in rule) {
+        const cleanSource = sanitizeGeodataEntries(rule.source, 'ip');
+        if (cleanSource.length > 0) rule.source = cleanSource;
+        else delete rule.source;
+      }
+      if (Array.isArray(rule.inboundTag)) {
+        rule.inboundTag = rule.inboundTag.map((tag) =>
+          typeof tag === 'string' && removedTags.has(tag.trim()) ? 'socks' : tag
+        );
+      }
+
+      const hasMatcher =
+        'ip' in rule ||
+        'domain' in rule ||
+        'port' in rule ||
+        'sourcePort' in rule ||
+        'network' in rule ||
+        'source' in rule ||
+        'user' in rule ||
+        'inboundTag' in rule ||
+        'protocol' in rule ||
+        'attrs' in rule;
+
+      if (hasMatcher) {
+        cleanRules.push(rule);
+      }
+    }
+    routingObj.rules = cleanRules;
+  }
+
+  // Sanitize DNS servers' domains/expectIPs against missing ext:*.dat files
+  let dnsObj: Record<string, unknown> =
+    custom.dns && typeof custom.dns === 'object'
+      ? {...(custom.dns as Record<string, unknown>)}
+      : {
+          servers: [settings.vpnDns || '9.9.9.9'],
+          queryStrategy: settings.preferIpv6 ? 'UseIP' : 'UseIPv4',
+        };
+
+  if (Array.isArray(dnsObj.servers)) {
+    dnsObj.servers = dnsObj.servers.map((srv) => {
+      if (!srv || typeof srv !== 'object') return srv;
+      const s = {...(srv as Record<string, unknown>)};
+      if ('domains' in s) {
+        const cleanDomains = sanitizeGeodataEntries(s.domains, 'domain');
+        if (cleanDomains.length > 0) s.domains = cleanDomains;
+        else delete s.domains;
+      }
+      if ('expectIPs' in s) {
+        const cleanIps = sanitizeGeodataEntries(s.expectIPs, 'ip');
+        if (cleanIps.length > 0) s.expectIPs = cleanIps;
+        else delete s.expectIPs;
+      }
+      return s;
+    });
+  }
+
+  return {
+    ...custom,
+    stats: custom.stats || {},
+    policy: custom.policy || {
+      levels: {'8': {handshake: 4, connIdle: 300, uplinkOnly: 1, downlinkOnly: 1}},
+      system: {statsOutboundUplink: true, statsOutboundDownlink: true},
+    },
+    inbounds: [...inbounds, ...customInbounds],
+    dns: dnsObj,
+    ...(routingObj ? {routing: routingObj} : {}),
+  };
+}
+
 export function buildXrayConfigJson(cfg: VpnConfig, settings: V2raySettings): string {
   const inbounds: Array<Record<string, unknown>> = [
     {
@@ -205,31 +375,11 @@ export function buildXrayConfigJson(cfg: VpnConfig, settings: V2raySettings): st
     });
   }
 
-  // If JSON & Gaming config, preserve user's custom outbounds/routing while ensuring our local socks inbound + DNS
+  // If JSON & Gaming config, preserve user's custom outbounds/routing while sanitizing ext:*.dat rules and injecting local socks inbound
   if (cfg.protocol === 'Json') {
     try {
       const custom = JSON.parse(cfg.rawContent) as Record<string, unknown>;
-      const targetSocksPort = settings.socksPort || 10808;
-      const customInbounds = Array.isArray(custom.inbounds)
-        ? (custom.inbounds as Array<Record<string, unknown>>).filter((ib) => {
-            const proto = String(ib.protocol || '').toLowerCase();
-            return proto !== 'socks' && proto !== 'tun' && ib.port !== targetSocksPort;
-          })
-        : [];
-      const merged = {
-        ...custom,
-        stats: custom.stats || {},
-        policy: custom.policy || {
-          levels: {'8': {handshake: 4, connIdle: 300, uplinkOnly: 1, downlinkOnly: 1}},
-          system: {statsOutboundUplink: true, statsOutboundDownlink: true},
-        },
-        inbounds: [...inbounds, ...customInbounds],
-        dns: custom.dns || {
-          servers: [settings.vpnDns || '9.9.9.9'],
-          queryStrategy: settings.preferIpv6 ? 'UseIP' : 'UseIPv4',
-        },
-      };
-      return JSON.stringify(merged);
+      return JSON.stringify(sanitizeCustomXrayJson(custom, inbounds, settings));
     } catch {
       return cfg.rawContent;
     }

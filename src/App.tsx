@@ -63,6 +63,9 @@ export default function App() {
     ...DEFAULT_V2RAY_SETTINGS,
     ...readStorage('expicko_v2ray_settings', {}),
   }));
+  const [countryOrder, setCountryOrder] = useState<string[]>(() =>
+    readStorage('expicko_country_order', [])
+  );
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('home');
   const [desktopRightTab, setDesktopRightTab] = useState<'servers' | 'subs' | 'settings'>('servers');
@@ -95,9 +98,12 @@ export default function App() {
   const dir = getLanguageDir(lang);
   const isRtl = dir === 'rtl';
 
-  // Persist to localStorage
+  // Persist to localStorage (debounce configs write so Ping All / batch updates never freeze the WebView thread)
   useEffect(() => {
-    localStorage.setItem('expicko_configs', JSON.stringify(configs));
+    const timer = window.setTimeout(() => {
+      localStorage.setItem('expicko_configs', JSON.stringify(configs));
+    }, 350);
+    return () => window.clearTimeout(timer);
   }, [configs]);
   useEffect(() => {
     localStorage.setItem('expicko_subs', JSON.stringify(subscriptions));
@@ -120,6 +126,9 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('expicko_v2ray_settings', JSON.stringify(v2raySettings));
   }, [v2raySettings]);
+  useEffect(() => {
+    localStorage.setItem('expicko_country_order', JSON.stringify(countryOrder));
+  }, [countryOrder]);
 
   // Sync dark class and RTL direction on <html>
   useEffect(() => {
@@ -136,21 +145,25 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), isError ? 5200 : 3200);
   }, []);
 
-  // Resolve countries via GeoIP for configs whose remark didn't reveal a country
-  const enrichCountriesViaGeoIp = useCallback(async (newConfigs: VpnConfig[]) => {
-    const unknownHosts = newConfigs
-      .filter((c) => c.countryCode === 'ZZ' && c.host && c.category !== 'doh')
-      .map((c) => c.host);
-    if (unknownHosts.length === 0) return;
+  // Resolve countries strictly by IP / GeoIP for V2ray & JSON (never by config name)
+  const enrichCountriesViaGeoIp = useCallback(async (targetConfigs: VpnConfig[]) => {
+    const candidates = targetConfigs.filter(
+      (c) =>
+        (c.category === 'v2ray' || c.category === 'json') &&
+        !c.countryVerifiedByIp &&
+        c.host
+    );
+    const hostsToResolve = [...new Set(candidates.map((c) => c.host))];
+    if (hostsToResolve.length === 0) return;
     try {
       let map: Record<string, string> = {};
       if (isNativeAndroid()) {
-        map = await nativeGeoip(unknownHosts);
+        map = await nativeGeoip(hostsToResolve);
       } else {
         const res = await fetch('/api/geoip', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({hosts: unknownHosts}),
+          body: JSON.stringify({hosts: hostsToResolve}),
         });
         if (!res.ok) return;
         const data = (await res.json()) as {results?: Record<string, string>};
@@ -158,11 +171,15 @@ export default function App() {
       }
       if (Object.keys(map).length === 0) return;
 
-      const targetIds = new Set(newConfigs.map((c) => c.id));
+      const targetIds = new Set(candidates.map((c) => c.id));
       setConfigs((prev) =>
         prev.map((cfg) => {
-          if (targetIds.has(cfg.id) && cfg.countryCode === 'ZZ' && map[cfg.host]) {
-            return {...cfg, countryCode: map[cfg.host]};
+          if (targetIds.has(cfg.id) && !cfg.countryVerifiedByIp && map[cfg.host]) {
+            return {
+              ...cfg,
+              countryCode: map[cfg.host],
+              countryVerifiedByIp: true,
+            };
           }
           return cfg;
         })
@@ -171,6 +188,19 @@ export default function App() {
       // Ignore GeoIP network errors
     }
   }, []);
+
+  // On initial launch, migrate any previously-saved V2ray/JSON configs so they group by IP rather than name
+  const didGeoMigrateRef = useRef(false);
+  useEffect(() => {
+    if (didGeoMigrateRef.current) return;
+    didGeoMigrateRef.current = true;
+    const unverified = configs.filter(
+      (c) => (c.category === 'v2ray' || c.category === 'json') && !c.countryVerifiedByIp
+    );
+    if (unverified.length > 0) {
+      void enrichCountriesViaGeoIp(unverified);
+    }
+  }, [configs, enrichCountriesViaGeoIp]);
 
   const handleAddConfigs = useCallback(
     (incoming: VpnConfig[]) => {
@@ -348,7 +378,8 @@ export default function App() {
       setIsPingingAll(true);
       try {
         const queue = [...visible];
-        const workers = Array.from({length: Math.min(6, queue.length)}, async () => {
+        const concurrency = isNativeAndroid() ? 2 : 6;
+        const workers = Array.from({length: Math.min(concurrency, queue.length)}, async () => {
           while (queue.length > 0) {
             const next = queue.shift();
             if (next) await pingSingleConfig(next);
@@ -360,6 +391,25 @@ export default function App() {
       }
     },
     [isPingingAll, pingSingleConfig]
+  );
+
+  const handleReorderCountry = useCallback(
+    (code: string, direction: 'up' | 'down', visibleOrder: string[]) => {
+      setCountryOrder((prev) => {
+        const merged = [...prev.filter((c) => visibleOrder.includes(c))];
+        for (const c of visibleOrder) {
+          if (!merged.includes(c)) merged.push(c);
+        }
+        const idx = merged.indexOf(code);
+        if (idx === -1) return prev;
+        const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+        if (swapIdx < 0 || swapIdx >= merged.length) return prev;
+        const next = [...merged];
+        [next[idx], next[swapIdx]] = [next[swapIdx], next[idx]];
+        return next;
+      });
+    },
+    []
   );
 
   const selectedConfig = useMemo(
@@ -390,6 +440,20 @@ export default function App() {
         rxSpeedBps: ev.rxSpeedBps,
         txSpeedBps: ev.txSpeedBps,
       }));
+      if (ev.status === 'connected' && ev.configId && ev.exitCountryCode) {
+        const exitCc = ev.exitCountryCode;
+        setConfigs((prev) => {
+          const target = prev.find((c) => c.id === ev.configId);
+          if (!target || (target.countryCode === exitCc && target.countryVerifiedByIp)) {
+            return prev;
+          }
+          return prev.map((c) =>
+            c.id === ev.configId
+              ? {...c, countryCode: exitCc, countryVerifiedByIp: true}
+              : c
+          );
+        });
+      }
       if (ev.error && (ev.errorTimestamp || 0) > lastErrorTsRef.current) {
         lastErrorTsRef.current = ev.errorTimestamp || Date.now();
         showToast(ev.error, true);
@@ -409,7 +473,7 @@ export default function App() {
     const pollTimer = setInterval(() => {
       const st = nativeGetVpnState();
       if (st) applyNativeState(st);
-    }, 1000);
+    }, 2500);
 
     return () => {
       clearInterval(pollTimer);
@@ -703,9 +767,11 @@ export default function App() {
               selectedConfigId={selectedConfigId}
               connectedConfigId={connection.status === 'connected' ? connection.configId : null}
               protocolFilter={protocolFilter}
+              countryOrder={countryOrder}
               pingingIds={pingingIds}
               isPingingAll={isPingingAll}
               onChangeProtocol={setProtocolFilter}
+              onReorderCountry={handleReorderCountry}
               onSelectConfig={handleSelectConfig}
               onPingConfig={pingSingleConfig}
               onPingAll={handlePingAll}
@@ -865,7 +931,7 @@ export default function App() {
 
       {/* Toast Notification (Responsive wrap + dismiss button so long core messages never clip) */}
       {toast && (
-        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-[60] w-[min(92vw,420px)] px-4 py-3 rounded-2xl shadow-2xl text-xs font-semibold text-white bg-slate-900/95 dark:bg-slate-800/95 backdrop-blur-md border border-white/15 flex items-start justify-between gap-2.5">
+        <div className="animate-toast-in fixed top-16 left-1/2 -translate-x-1/2 z-[60] w-[min(92vw,420px)] px-4 py-3 rounded-2xl shadow-2xl text-xs font-semibold text-white bg-slate-900/95 dark:bg-slate-800/95 backdrop-blur-md border border-white/15 flex items-start justify-between gap-2.5">
           <span
             className={`break-words leading-relaxed flex-1 ${
               toast.isError ? 'text-rose-300' : 'text-emerald-300'
