@@ -253,13 +253,9 @@ class ExPickoVpnService : VpnService() {
                         totalRx = arr[3]
                     }
                 } else {
-                    try {
-                        val downDelta = coreController?.queryStats("proxy", "downlink") ?: 0L
-                        val upDelta = coreController?.queryStats("proxy", "uplink") ?: 0L
-                        totalRx += maxOf(0L, downDelta)
-                        totalTx += maxOf(0L, upDelta)
-                    } catch (_: Exception) {
-                    }
+                    val (downDelta, upDelta) = queryXrayTrafficDelta(coreController)
+                    totalRx += downDelta
+                    totalTx += upDelta
                 }
                 val rxSpeed = maxOf(0L, totalRx - prevRx)
                 val txSpeed = maxOf(0L, totalTx - prevTx)
@@ -524,6 +520,35 @@ class ExPickoVpnService : VpnService() {
             )
         } else {
             startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun queryXrayTrafficDelta(controller: CoreController?): Pair<Long, Long> {
+        if (controller == null) return Pair(0L, 0L)
+        return try {
+            val method = controller.javaClass.methods.firstOrNull {
+                it.name == "queryAllOutboundTrafficStats" && it.parameterCount == 0
+            } ?: return Pair(0L, 0L)
+            val raw = method.invoke(controller) as? String ?: return Pair(0L, 0L)
+            if (raw.isBlank()) return Pair(0L, 0L)
+
+            var down = 0L
+            var up = 0L
+            for (entry in raw.split(";")) {
+                if (entry.isBlank()) continue
+                val parts = entry.split(",")
+                if (parts.size < 3) continue
+                val direction = parts[1].trim().lowercase()
+                val bytes = parts[2].trim().toLongOrNull() ?: 0L
+                if (bytes <= 0L) continue
+                when {
+                    direction.startsWith("down") -> down += bytes
+                    direction.startsWith("up") -> up += bytes
+                }
+            }
+            Pair(down, up)
+        } catch (_: Exception) {
+            Pair(0L, 0L)
         }
     }
 
