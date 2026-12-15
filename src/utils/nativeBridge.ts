@@ -6,7 +6,6 @@ export interface NativeVpnEvent {
   configId: string | null;
   wgFallbackToDns: boolean;
   activeDnsUsed: string | null;
-  exitCountryCode?: string | null;
   rxBytes: number;
   txBytes: number;
   rxSpeedBps: number;
@@ -26,7 +25,6 @@ interface ExPickoNativeBridge {
   pingAsync(reqId: string, payloadJson: string): void;
   fetchSubscriptionAsync(reqId: string, url: string): void;
   geoipAsync(reqId: string, hostsJson: string): void;
-  detectExitCountryAsync(reqId: string, xrayJson: string): void;
 }
 
 declare global {
@@ -145,13 +143,11 @@ export function nativeGetVpnState(): NativeVpnEvent | null {
 
 export async function nativePing(
   cfg: VpnConfig,
-  settings: V2raySettings,
-  detectExitCountry = false
+  settings: V2raySettings
 ): Promise<{
   ok: boolean;
   latencyMs: number | null;
   usedDnsFallback: boolean;
-  exitCountryCode?: string | null;
 }> {
   if (!window.ExPickoNative) {
     return {ok: false, latencyMs: null, usedDnsFallback: false};
@@ -170,7 +166,6 @@ export async function nativePing(
       dnsPrimary: cfg.dns?.primary || '',
       wgDns: cfg.wireguard?.dns || '1.1.1.1',
       xrayJson,
-      detectExitCountry,
     };
     const resRaw = await invokeNativeAsync(
       (reqId) => window.ExPickoNative!.pingAsync(reqId, JSON.stringify(payload)),
@@ -180,36 +175,14 @@ export async function nativePing(
       ok?: boolean;
       latencyMs?: number | null;
       usedDnsFallback?: boolean;
-      exitCountryCode?: string | null;
     };
     return {
       ok: Boolean(parsed.ok),
       latencyMs: typeof parsed.latencyMs === 'number' ? parsed.latencyMs : null,
       usedDnsFallback: Boolean(parsed.usedDnsFallback),
-      exitCountryCode: parsed.exitCountryCode || null,
     };
   } catch {
     return {ok: false, latencyMs: null, usedDnsFallback: false};
-  }
-}
-
-export async function nativeDetectExitCountry(
-  cfg: VpnConfig,
-  settings: V2raySettings
-): Promise<string | null> {
-  if (!window.ExPickoNative || (cfg.category !== 'v2ray' && cfg.category !== 'json')) {
-    return null;
-  }
-  try {
-    const xrayJson = buildXrayConfigJson(cfg, settings);
-    const raw = await invokeNativeAsync(
-      (reqId) => window.ExPickoNative!.detectExitCountryAsync(reqId, xrayJson),
-      15000
-    );
-    const parsed = JSON.parse(raw) as {ok?: boolean; countryCode?: string};
-    return parsed.ok && parsed.countryCode ? parsed.countryCode : null;
-  } catch {
-    return null;
   }
 }
 

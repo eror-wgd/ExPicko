@@ -48,7 +48,7 @@ export function SubscriptionsScreen({
             <button
               type="button"
               onClick={onRefreshAll}
-              className="min-h-[40px] px-3.5 rounded-xl border border-black/10 dark:border-white/10 bg-white dark:bg-white/5 text-xs font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1.5 cursor-pointer"
+              className="theme-surface min-h-[40px] px-3.5 rounded-xl border text-xs font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1.5 transition-transform duration-150 active:scale-95 cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               {t.subRefreshAll}
@@ -57,7 +57,7 @@ export function SubscriptionsScreen({
           <button
             type="button"
             onClick={onAddNew}
-            className="min-h-[40px] px-3.5 rounded-xl text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer"
+            className="min-h-[40px] px-3.5 rounded-xl text-xs font-semibold text-white flex items-center gap-1.5 transition-transform duration-150 active:scale-95 cursor-pointer"
             style={{backgroundColor: theme.accent}}
           >
             <Plus className="w-4 h-4" />
@@ -67,7 +67,7 @@ export function SubscriptionsScreen({
       </div>
 
       {subscriptions.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-black/15 dark:border-white/15 py-12 px-6 text-center space-y-2">
+        <div className="theme-surface rounded-2xl border border-dashed py-12 px-6 text-center space-y-2">
           <p className="font-display font-semibold text-sm text-slate-800 dark:text-slate-100">
             {t.subNoSubs}
           </p>
@@ -80,7 +80,7 @@ export function SubscriptionsScreen({
             return (
               <div
                 key={sub.id}
-                className="rounded-2xl border border-black/8 dark:border-white/10 bg-white dark:bg-white/5 p-4 space-y-3"
+                className="theme-surface rounded-2xl border p-4 space-y-3 shadow-xs"
               >
                 {isEditing ? (
                   <div className="space-y-3">

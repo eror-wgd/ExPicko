@@ -57,11 +57,4 @@ class NativeBridge(private val activity: MainActivity) {
             NetworkProbe.geoip(hostsJson)
         }
     }
-
-    @JavascriptInterface
-    fun detectExitCountryAsync(reqId: String, xrayJson: String) {
-        activity.runAsyncBridgeTask(reqId) {
-            NetworkProbe.detectXrayExitCountryJson(activity.applicationContext, xrayJson)
-        }
-    }
 }

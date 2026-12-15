@@ -72,11 +72,11 @@ export function SettingsScreen({
         disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'
       }`}
       style={{
-        backgroundColor: checked ? '#F97316' : darkMode ? '#4B5563' : '#CBD5E1',
+        backgroundColor: checked ? theme.accent : darkMode ? '#4B5563' : '#CBD5E1',
       }}
     >
       <div
-        className={`w-5 h-5 rounded-full bg-white shadow transition-transform ${
+        className={`w-5 h-5 rounded-full bg-white shadow transition-transform duration-200 ${
           checked ? 'translate-x-5 rtl:-translate-x-5' : ''
         }`}
       />
@@ -92,7 +92,7 @@ export function SettingsScreen({
       </div>
 
       {/* Section 1: ExpressVPN Themes, Dark Mode & Languages (No Arabic) */}
-      <section className="rounded-2xl border border-black/8 dark:border-white/10 bg-white dark:bg-white/5 overflow-hidden">
+      <section className="theme-surface rounded-2xl border overflow-hidden shadow-xs">
         <div className="px-4 py-3 border-b border-black/6 dark:border-white/8">
           <h3 className="font-display font-semibold text-sm text-slate-900 dark:text-slate-100">
             {t.appearanceSection}
@@ -112,11 +112,15 @@ export function SettingsScreen({
                   key={item.id}
                   type="button"
                   onClick={() => onChangeTheme(item.id)}
-                  className={`min-h-[48px] p-2.5 rounded-xl border text-start flex items-center gap-2.5 transition-colors cursor-pointer ${
-                    active
-                      ? 'border-slate-900 dark:border-white bg-black/[0.03] dark:bg-white/[0.08]'
-                      : 'border-black/10 dark:border-white/10 hover:bg-black/[0.02] dark:hover:bg-white/[0.04]'
-                  }`}
+                  className="min-h-[48px] p-2.5 rounded-xl border text-start flex items-center gap-2.5 transition-all duration-150 active:scale-[0.97] cursor-pointer"
+                  style={{
+                    borderColor: active ? item.accent : 'var(--app-border)',
+                    backgroundColor: active
+                      ? darkMode
+                        ? item.accentSoftDark
+                        : item.accentSoftLight
+                      : 'transparent',
+                  }}
                 >
                   <div className="flex -space-x-1 rtl:space-x-reverse shrink-0">
                     {item.previewSwatches.map((hex, i) => (
@@ -127,7 +131,7 @@ export function SettingsScreen({
                       />
                     ))}
                   </div>
-                  <span className="text-xs font-medium text-slate-800 dark:text-slate-100 truncate">
+                  <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
                     {lang === 'fa' ? item.nameFa : item.nameEn}
                   </span>
                 </button>
@@ -171,7 +175,7 @@ export function SettingsScreen({
       </section>
 
       {/* Section 2: V2ray & JSON Core Settings */}
-      <section className="rounded-2xl border border-black/8 dark:border-white/10 bg-white dark:bg-white/5 overflow-hidden">
+      <section className="theme-surface rounded-2xl border overflow-hidden shadow-xs">
         <div className="px-4 py-3 border-b border-black/6 dark:border-white/8 space-y-1">
           <div className="flex items-center justify-between gap-2">
             <h3 className="font-display font-semibold text-sm text-slate-900 dark:text-slate-100">
@@ -478,7 +482,7 @@ export function SettingsScreen({
       {/* Edit Dialog */}
       {dialog && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
-          <div className="w-full max-w-sm rounded-3xl bg-white dark:bg-[#1B222A] border border-black/10 dark:border-white/10 p-5 space-y-4 shadow-2xl">
+          <div className="animate-modal-pop theme-surface w-full max-w-sm rounded-3xl border p-5 space-y-4 shadow-2xl">
             <h4 className="font-display font-bold text-base text-slate-900 dark:text-slate-100">
               {dialog.title}
             </h4>

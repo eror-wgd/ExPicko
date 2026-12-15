@@ -410,7 +410,128 @@ export function parseV2rayUri(line: string, subscriptionId?: string, subscriptio
   return null;
 }
 
-export function parseJsonConfigText(text: string, customName?: string, subscriptionId?: string, subscriptionName?: string): ParseResult {
+function extractHostPortFromJsonOutbound(outbound: Record<string, unknown>): {host: string; port: number} | null {
+  const settings = outbound.settings;
+  if (!settings || typeof settings !== 'object') return null;
+  const s = settings as Record<string, unknown>;
+
+  if (Array.isArray(s.vnext) && s.vnext[0] && typeof s.vnext[0] === 'object') {
+    const vnext = s.vnext[0] as Record<string, unknown>;
+    if (typeof vnext.address === 'string' && vnext.address.trim()) {
+      return {
+        host: vnext.address.trim(),
+        port: typeof vnext.port === 'number' ? vnext.port : parseInt(String(vnext.port || '443'), 10) || 443,
+      };
+    }
+  }
+
+  if (Array.isArray(s.servers) && s.servers[0] && typeof s.servers[0] === 'object') {
+    const srv = s.servers[0] as Record<string, unknown>;
+    if (typeof srv.address === 'string' && srv.address.trim()) {
+      return {
+        host: srv.address.trim(),
+        port: typeof srv.port === 'number' ? srv.port : parseInt(String(srv.port || '443'), 10) || 443,
+      };
+    }
+  }
+
+  if (typeof s.address === 'string' && s.address.trim()) {
+    return {
+      host: s.address.trim(),
+      port: typeof s.port === 'number' ? s.port : parseInt(String(s.port || '443'), 10) || 443,
+    };
+  }
+
+  if (typeof s.server === 'string' && s.server.trim()) {
+    return {
+      host: s.server.trim(),
+      port: typeof s.port === 'number' ? s.port : parseInt(String(s.port || '443'), 10) || 443,
+    };
+  }
+
+  if (Array.isArray(s.peers) && s.peers[0] && typeof s.peers[0] === 'object') {
+    const peer = s.peers[0] as Record<string, unknown>;
+    if (typeof peer.endpoint === 'string' && peer.endpoint.trim()) {
+      const ep = peer.endpoint.trim();
+      const bracketMatch = ep.match(/^\[([^\]]+)\](?::(\d+))?$/);
+      if (bracketMatch) {
+        return {
+          host: bracketMatch[1],
+          port: bracketMatch[2] ? parseInt(bracketMatch[2], 10) || 51820 : 51820,
+        };
+      }
+      const lastColon = ep.lastIndexOf(':');
+      if (lastColon > 0 && ep.indexOf(':') === lastColon) {
+        return {
+          host: ep.slice(0, lastColon),
+          port: parseInt(ep.slice(lastColon + 1), 10) || 51820,
+        };
+      }
+      return {host: ep, port: 51820};
+    }
+  }
+
+  return null;
+}
+
+export function extractJsonConfigMetadata(
+  parsed: Record<string, unknown>
+): {remark: string | null; host: string; port: number} {
+  const outbounds = Array.isArray(parsed.outbounds)
+    ? (parsed.outbounds as Array<Record<string, unknown>>)
+    : [];
+
+  const ignoredProtos = new Set(['freedom', 'blackhole', 'dns', 'loopback']);
+  let host = '';
+  let port = 443;
+
+  // Prefer non-loopback real proxy outbounds (vless, vmess, trojan, shadowsocks, wireguard, etc.)
+  for (const ob of outbounds) {
+    const proto = String(ob.protocol || '').toLowerCase();
+    if (ignoredProtos.has(proto)) continue;
+    const ep = extractHostPortFromJsonOutbound(ob);
+    if (ep && ep.host && ep.host !== '127.0.0.1' && ep.host !== '::1' && ep.host !== 'localhost') {
+      host = ep.host;
+      port = ep.port;
+      break;
+    }
+  }
+
+  // Fallback to any outbound endpoint if none was non-loopback
+  if (!host) {
+    for (const ob of outbounds) {
+      const proto = String(ob.protocol || '').toLowerCase();
+      if (ignoredProtos.has(proto)) continue;
+      const ep = extractHostPortFromJsonOutbound(ob);
+      if (ep && ep.host) {
+        host = ep.host;
+        port = ep.port;
+        break;
+      }
+    }
+  }
+
+  const rawRemark =
+    (typeof parsed.remarks === 'string' && parsed.remarks.trim()) ||
+    (typeof parsed.remark === 'string' && parsed.remark.trim()) ||
+    (typeof parsed.ps === 'string' && parsed.ps.trim()) ||
+    (typeof parsed.name === 'string' && parsed.name.trim()) ||
+    null;
+
+  return {
+    remark: rawRemark,
+    host: host || '127.0.0.1',
+    port,
+  };
+}
+
+export function parseJsonConfigText(
+  text: string,
+  customName?: string,
+  subscriptionId?: string,
+  subscriptionName?: string,
+  preferCustomName = false
+): ParseResult {
   try {
     const parsed = JSON.parse(text) as Record<string, unknown>;
     if (!parsed || typeof parsed !== 'object') {
@@ -418,43 +539,14 @@ export function parseJsonConfigText(text: string, customName?: string, subscript
     }
 
     const outbounds = Array.isArray(parsed.outbounds) ? (parsed.outbounds as Array<Record<string, unknown>>) : [];
-    const firstOutbound = outbounds.find((o) => {
-      const proto = String(o.protocol || '').toLowerCase();
-      return proto !== 'freedom' && proto !== 'blackhole' && proto !== 'dns';
-    }) || outbounds[0];
-
-    let host = '127.0.0.1';
-    let port = 443;
-
-    if (firstOutbound && firstOutbound.settings && typeof firstOutbound.settings === 'object') {
-      const settings = firstOutbound.settings as Record<string, unknown>;
-      if (Array.isArray(settings.vnext) && settings.vnext[0] && typeof settings.vnext[0] === 'object') {
-        const vnext = settings.vnext[0] as Record<string, unknown>;
-        if (typeof vnext.address === 'string') host = vnext.address;
-        if (typeof vnext.port === 'number') port = vnext.port;
-      } else if (Array.isArray(settings.servers) && settings.servers[0] && typeof settings.servers[0] === 'object') {
-        const srv = settings.servers[0] as Record<string, unknown>;
-        if (typeof srv.address === 'string') host = srv.address;
-        if (typeof srv.port === 'number') port = srv.port;
-      } else if (Array.isArray(settings.peers) && settings.peers[0] && typeof settings.peers[0] === 'object') {
-        const peer = settings.peers[0] as Record<string, unknown>;
-        if (typeof peer.endpoint === 'string') {
-          const ep = peer.endpoint.split(':');
-          host = ep[0] || host;
-          port = parseInt(ep[1] || '51820', 10) || 51820;
-        }
-      }
-    }
-
     if (outbounds.length === 0 && !parsed.inbounds && !parsed.routing) {
       return {ok: false, error: 'INVALID_FORMAT'};
     }
 
-    const remark =
-      customName?.trim() ||
-      (typeof parsed.remarks === 'string' && parsed.remarks.trim()) ||
-      (typeof parsed.remark === 'string' && parsed.remark.trim()) ||
-      `JSON ${host}`;
+    const meta = extractJsonConfigMetadata(parsed);
+    const remark = preferCustomName
+      ? customName?.trim() || meta.remark || `JSON ${meta.host}`
+      : meta.remark || customName?.trim() || `JSON ${meta.host}`;
 
     return {
       ok: true,
@@ -469,8 +561,8 @@ export function parseJsonConfigText(text: string, customName?: string, subscript
           secret: false,
           subscriptionId,
           subscriptionName,
-          host,
-          port,
+          host: meta.host,
+          port: meta.port,
           rawContent: JSON.stringify(parsed, null, 2),
           createdAt: Date.now(),
         },

@@ -21,6 +21,7 @@ interface HomeScreenProps {
   t: TranslationDict;
   lang: 'en' | 'fa' | string;
   isRtl: boolean;
+  darkMode: boolean;
   theme: ThemePalette;
   selectedConfig: VpnConfig | null;
   connection: ConnectionState;
@@ -60,6 +61,7 @@ export function HomeScreen({
   t,
   lang,
   isRtl,
+  darkMode,
   theme,
   selectedConfig,
   connection,
@@ -98,7 +100,11 @@ export function HomeScreen({
     {id: 'doh', label: t.protoDoh},
   ];
 
-  const country = selectedConfig ? getCountryInfo(selectedConfig.countryCode) : null;
+  const isXrayConfig =
+    !selectedConfig || selectedConfig.category === 'v2ray' || selectedConfig.category === 'json';
+
+  const country =
+    selectedConfig && !isXrayConfig ? getCountryInfo(selectedConfig.countryCode) : null;
   const countryLabel = country
     ? selectedConfig?.countryCode === 'DOH'
       ? t.protoDoh
@@ -117,9 +123,6 @@ export function HomeScreen({
     return v2raySettings.useHevTun ? 'Xray-core + Hev TUN' : 'Xray-core';
   })();
 
-  const isXrayConfig =
-    !selectedConfig || selectedConfig.category === 'v2ray' || selectedConfig.category === 'json';
-
   const activeDnsDisplay = (() => {
     if (connection.activeDnsUsed) return connection.activeDnsUsed;
     if (!selectedConfig || isXrayConfig) return null;
@@ -131,12 +134,14 @@ export function HomeScreen({
     return null;
   })();
 
-  // ExpressVPN 12.72.1 concentric arch palette
+  // ExpressVPN 12.72.1 concentric arch palette (adapts to ALL themes in both Light and Dark mode)
   const archGradient = isConnected
     ? 'radial-gradient(circle at 50% 88%, #BCE8D5 0%, #72CEA8 28%, #1C9B6B 58%, #007A4F 95%)'
     : isConnecting
       ? 'radial-gradient(circle at 50% 88%, #FDE68A 0%, #FBBF24 30%, #D97706 65%, #92400E 100%)'
-      : `radial-gradient(circle at 50% 88%, #F8E8D4 0%, #F1C8A8 28%, #E59B78 58%, ${theme.accent} 98%)`;
+      : darkMode
+        ? theme.heroDarkGradient
+        : theme.heroLightGradient;
 
   const powerIconColor = isConnected
     ? theme.connected
@@ -147,8 +152,8 @@ export function HomeScreen({
         : theme.accent;
 
   return (
-    <div className="flex flex-col items-center pb-24 lg:pb-6 overflow-hidden -mt-14 lg:mt-0">
-      {/* ExpressVPN 12.72.1 Concentric Arch Hero Banner (Sweeps seamlessly up under mobile header) */}
+    <div className="flex flex-col items-center pb-6 overflow-hidden">
+      {/* ExpressVPN 12.72.1 Concentric Arch Hero Banner */}
       <div className="relative w-full h-64 sm:h-68 lg:h-58 flex flex-col items-center justify-end select-none">
         <div
           className="absolute inset-x-0 top-0 h-52 sm:h-56 lg:h-46 overflow-hidden lg:rounded-t-3xl transition-all duration-500"
@@ -206,7 +211,7 @@ export function HomeScreen({
             ? connection.wgFallbackToDns
               ? t.dnsFallbackBanner
               : isXrayConfig
-                ? `${activeCoreLabel} · ${selectedConfig?.protocol || 'Xray'}${countryLabel ? ` · ${countryLabel}` : ''}`
+                ? `${activeCoreLabel} · ${selectedConfig?.protocol || 'Xray'}`
                 : `${activeCoreLabel} · ${activeDnsDisplay || selectedConfig?.protocol || ''}`
             : selectedConfig
               ? t.tapToConnect
@@ -220,11 +225,19 @@ export function HomeScreen({
         <button
           type="button"
           onClick={onOpenLocations}
-          className="w-full min-h-[68px] rounded-2xl border border-black/8 dark:border-white/10 bg-white dark:bg-[#1B222A] shadow-[0_4px_16px_rgba(0,0,0,0.05)] px-4 py-3 flex items-center justify-between gap-3 text-start transition-colors hover:bg-black/[0.015] dark:hover:bg-white/[0.06] active:scale-[0.99] cursor-pointer"
+          className="theme-surface w-full min-h-[68px] rounded-2xl border shadow-[0_4px_16px_rgba(0,0,0,0.04)] px-4 py-3 flex items-center justify-between gap-3 text-start transition-all duration-150 active:scale-[0.985] cursor-pointer"
         >
           <div className="flex items-center gap-3.5 min-w-0">
-            <div className="w-10 h-8 rounded-lg bg-slate-100 dark:bg-white/10 flex items-center justify-center text-2xl shrink-0">
-              {selectedConfig ? (selectedConfig.countryCode === 'DOH' ? '🛡️' : country?.flag) : '🌐'}
+            <div className="theme-surface-alt w-10 h-8 rounded-lg flex items-center justify-center text-xl shrink-0">
+              {selectedConfig
+                ? selectedConfig.category === 'doh'
+                  ? '🛡️'
+                  : selectedConfig.category === 'v2ray'
+                    ? '⚡'
+                    : selectedConfig.category === 'json'
+                      ? '🎮'
+                      : country?.flag || '🌐'
+                : '🌐'}
             </div>
             <div className="min-w-0">
               <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
@@ -235,8 +248,16 @@ export function HomeScreen({
               </div>
               {selectedConfig && (
                 <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-                  <span className="font-semibold">{selectedConfig.protocol}</span>
-                  {countryLabel && (
+                  <span className="font-semibold" style={{color: theme.accent}}>
+                    {selectedConfig.protocol}
+                  </span>
+                  {isXrayConfig && !selectedConfig.secret && selectedConfig.host && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="truncate font-mono-num">{selectedConfig.host}</span>
+                    </>
+                  )}
+                  {!isXrayConfig && countryLabel && (
                     <>
                       <span aria-hidden="true">·</span>
                       <span className="truncate">{countryLabel}</span>
@@ -257,13 +278,13 @@ export function HomeScreen({
 
           <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200 shrink-0">
             <span>{lang === 'fa' ? 'تغییر' : 'Change'}</span>
-            <MapPin className="w-4 h-4 text-slate-700 dark:text-slate-300" />
+            <MapPin className="w-4 h-4" style={{color: theme.accent}} />
           </div>
         </button>
 
         {/* Live Session Stats (Only when connected) */}
         {isConnected && (
-          <div className="w-full grid grid-cols-3 gap-2 rounded-2xl border border-black/8 dark:border-white/10 bg-white dark:bg-[#1B222A] shadow-[0_4px_16px_rgba(0,0,0,0.05)] px-4 py-3">
+          <div className="animate-fade-slide theme-surface w-full grid grid-cols-3 gap-2 rounded-2xl border shadow-[0_4px_16px_rgba(0,0,0,0.04)] px-4 py-3">
             <div className="flex flex-col items-center text-center">
               <span className="flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
                 <ArrowDown className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
@@ -303,7 +324,7 @@ export function HomeScreen({
         )}
 
         {/* Protocol Switcher Grid (3x2 so all 6 protocols fit cleanly without horizontal clipping) */}
-        <div className="rounded-2xl border border-black/8 dark:border-white/10 bg-white dark:bg-[#1B222A] shadow-[0_4px_16px_rgba(0,0,0,0.05)] p-3.5">
+        <div className="theme-surface rounded-2xl border shadow-[0_4px_16px_rgba(0,0,0,0.04)] p-3.5">
           <div className="flex items-center justify-between mb-2.5 px-0.5">
             <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300">
               <SlidersHorizontal className="w-3.5 h-3.5" />
@@ -321,10 +342,10 @@ export function HomeScreen({
                   key={p.id}
                   type="button"
                   onClick={() => onChangeProtocol(p.id)}
-                  className={`min-h-[38px] px-2 py-1.5 rounded-xl text-[11px] sm:text-xs font-semibold text-center truncate transition-all cursor-pointer ${
+                  className={`min-h-[38px] px-2 py-1.5 rounded-xl text-[11px] sm:text-xs font-semibold text-center truncate transition-all duration-150 active:scale-95 cursor-pointer ${
                     active
                       ? 'text-white shadow-sm'
-                      : 'bg-slate-100 dark:bg-white/8 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-white/12'
+                      : 'theme-surface-alt text-slate-700 dark:text-slate-300 hover:opacity-90'
                   }`}
                   style={active ? {backgroundColor: theme.accent} : undefined}
                 >
@@ -335,11 +356,11 @@ export function HomeScreen({
           </div>
         </div>
 
-        {/* ExpressVPN-Style Emerald Core Shield & Live Latency Card */}
+        {/* ExpressVPN-Style Core Shield & Live Latency Card */}
         <div
-          className="relative overflow-hidden rounded-2xl p-4 text-white shadow-[0_8px_24px_rgba(0,122,79,0.22)]"
+          className="relative overflow-hidden rounded-2xl p-4 text-white shadow-[0_8px_24px_rgba(0,0,0,0.14)]"
           style={{
-            background: 'linear-gradient(135deg, #007D58 0%, #055C43 100%)',
+            background: theme.coreCardGradient,
           }}
         >
           {/* Subtle decorative signal waves */}
@@ -400,13 +421,14 @@ export function HomeScreen({
         <button
           type="button"
           onClick={onOpenLocations}
-          className="relative w-full overflow-hidden rounded-2xl border border-emerald-900/10 dark:border-white/10 bg-[#EAF3F0] dark:bg-[#172321] px-4 py-3.5 text-start transition-colors hover:bg-[#E1EEE9] dark:hover:bg-[#1D2C29] active:scale-[0.99] cursor-pointer"
+          className="theme-surface relative w-full overflow-hidden rounded-2xl border px-4 py-3.5 text-start transition-all duration-150 active:scale-[0.985] cursor-pointer"
         >
           {/* Decorative stylized continent dots / map geometry */}
           <svg
             aria-hidden="true"
             viewBox="0 0 320 90"
-            className="pointer-events-none absolute inset-0 w-full h-full opacity-25 dark:opacity-15 text-emerald-800 dark:text-emerald-300"
+            className="pointer-events-none absolute inset-0 w-full h-full opacity-15"
+            style={{color: theme.connected}}
             fill="currentColor"
           >
             <path d="M24 22c14-6 34-4 42 5 6 7 2 18-7 22-12 5-28 1-35-8-5-7-6-15 0-19zm92-4c18-8 45-6 61 4 10 6 12 18 4 27-9 10-28 14-44 10-16-4-30-15-28-27 1-6 3-11 7-14zm116 9c15-5 35-2 46 8 9 8 8 22-3 28-14 8-35 7-48-3-10-8-10-24 5-33zm-65 36c11-4 25-2 31 6 5 7 1 16-9 18-12 3-26-2-29-10-2-6 1-11 7-14z" />
@@ -414,7 +436,13 @@ export function HomeScreen({
 
           <div className="relative z-10 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              <div className="w-10 h-10 rounded-xl bg-white/85 dark:bg-white/10 flex items-center justify-center text-emerald-700 dark:text-emerald-300 shrink-0 shadow-xs">
+              <div
+                className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0 shadow-xs"
+                style={{
+                  backgroundColor: darkMode ? theme.accentSoftDark : theme.accentSoftLight,
+                  color: theme.accent,
+                }}
+              >
                 <Globe2 className="w-5 h-5" />
               </div>
               <div className="min-w-0">

@@ -22,16 +22,11 @@ import kotlinx.coroutines.sync.withLock
 import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.Proxy
-import java.util.concurrent.TimeUnit
 
 class ExPickoVpnService : VpnService() {
 
@@ -48,7 +43,6 @@ class ExPickoVpnService : VpnService() {
     private val engineLock = Any()
     private var activeJob: Job? = null
     private var statsJob: Job? = null
-    private var exitGeoJob: Job? = null
 
     private var tunPfd: ParcelFileDescriptor? = null
     private var coreController: CoreController? = null
@@ -57,8 +51,6 @@ class ExPickoVpnService : VpnService() {
     private var dnsLoop: LocalDnsTunnelLoop? = null
 
     private var currentConfigId: String? = null
-    @Volatile
-    private var detectedExitCountry: String? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -113,7 +105,6 @@ class ExPickoVpnService : VpnService() {
 
     private suspend fun handleStart(payloadRaw: String) {
         stopAllEngines(emitDisconnected = false)
-        detectedExitCountry = null
 
         val payload = try {
             JSONObject(payloadRaw)
@@ -271,71 +262,10 @@ class ExPickoVpnService : VpnService() {
                 status = "connected",
                 configId = configId,
                 wgFallbackToDns = false,
-                activeDnsUsed = null,
-                exitCountryCode = detectedExitCountry
+                activeDnsUsed = null
             )
         )
-        startXrayExitCountryProbe(configId, name, tunnelLabel, socksPort)
         startXrayStatsLoop(configId)
-    }
-
-    private fun startXrayExitCountryProbe(
-        configId: String,
-        name: String,
-        tunnelLabel: String,
-        socksPort: Int
-    ) {
-        exitGeoJob?.cancel()
-        exitGeoJob = serviceScope.launch {
-            delay(450)
-            val cc = queryExitCountryOverSocks(socksPort) ?: return@launch
-            if (currentConfigId == configId && isActive) {
-                detectedExitCountry = cc
-                startForegroundCompat("ExPickoVPN · $name", "Connected · $tunnelLabel · $cc")
-                val cur = VpnStateHolder.snapshot
-                if (cur.status == "connected" && cur.configId == configId) {
-                    VpnStateHolder.update(cur.copy(exitCountryCode = cc))
-                }
-            }
-        }
-    }
-
-    private fun queryExitCountryOverSocks(socksPort: Int): String? {
-        return try {
-            val client = OkHttpClient.Builder()
-                .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", socksPort)))
-                .connectTimeout(5, TimeUnit.SECONDS)
-                .readTimeout(5, TimeUnit.SECONDS)
-                .build()
-
-            for (probeUrl in listOf(
-                "https://api.country.is/",
-                "http://ip-api.com/json/?fields=status,countryCode",
-                "https://ipwho.is/"
-            )) {
-                try {
-                    val req = Request.Builder().url(probeUrl).build()
-                    client.newCall(req).execute().use { resp ->
-                        if (resp.isSuccessful) {
-                            val body = resp.body?.string() ?: return@use
-                            val j = JSONObject(body)
-                            val cc = (
-                                j.optString("country")
-                                    .ifBlank { j.optString("countryCode") }
-                                    .ifBlank { j.optString("country_code") }
-                            )
-                                .trim()
-                                .uppercase()
-                            if (cc.length == 2 && cc != "ZZ") return cc
-                        }
-                    }
-                } catch (_: Exception) {
-                }
-            }
-            null
-        } catch (_: Exception) {
-            null
-        }
     }
 
     private fun startXrayStatsLoop(configId: String) {
@@ -369,7 +299,6 @@ class ExPickoVpnService : VpnService() {
                         configId = configId,
                         wgFallbackToDns = false,
                         activeDnsUsed = null,
-                        exitCountryCode = detectedExitCountry,
                         rxBytes = totalRx,
                         txBytes = totalTx,
                         rxSpeedBps = rxSpeed,
@@ -572,9 +501,6 @@ class ExPickoVpnService : VpnService() {
         synchronized(engineLock) {
             statsJob?.cancel()
             statsJob = null
-            exitGeoJob?.cancel()
-            exitGeoJob = null
-            detectedExitCountry = null
 
             try {
                 dnsLoop?.stop()

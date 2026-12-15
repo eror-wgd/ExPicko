@@ -1,7 +1,6 @@
 package com.expicko.vpn
 
 import android.content.Context
-import libv2ray.CoreCallbackHandler
 import libv2ray.Libv2ray
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -13,8 +12,6 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.Proxy
-import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.TimeUnit
 
@@ -98,7 +95,6 @@ object NetworkProbe {
                 category == "v2ray" || category == "json" -> {
                     ensureXrayInit(context)
                     val xrayJson = req.optString("xrayJson")
-                    val wantExitCountry = req.optBoolean("detectExitCountry", false)
                     val delay = if (xrayJson.isNotBlank()) {
                         var measured = -1L
                         try {
@@ -115,12 +111,6 @@ object NetworkProbe {
                         out.put("ok", true)
                         out.put("latencyMs", delay)
                         out.put("usedDnsFallback", false)
-                        if (wantExitCountry && xrayJson.isNotBlank()) {
-                            val exitCc = detectXrayExitCountry(context, xrayJson)
-                            if (exitCc != null) {
-                                out.put("exitCountryCode", exitCc)
-                            }
-                        }
                     } else {
                         val tcpMs = pingTcp(host, port.takeIf { it > 0 } ?: 443, 2500)
                         out.put("ok", tcpMs != null)
@@ -237,122 +227,6 @@ object NetworkProbe {
         } catch (_: Exception) {
         }
         return out.toString()
-    }
-
-    fun detectXrayExitCountryJson(context: Context, xrayJson: String): String {
-        val out = JSONObject()
-        val cc = detectXrayExitCountry(context, xrayJson)
-        if (cc != null) {
-            out.put("ok", true)
-            out.put("countryCode", cc)
-        } else {
-            out.put("ok", false)
-        }
-        return out.toString()
-    }
-
-    fun detectXrayExitCountry(context: Context, xrayJson: String): String? {
-        if (xrayJson.isBlank()) return null
-        ensureXrayInit(context)
-        val freePort = try {
-            ServerSocket(0).use { it.localPort }
-        } catch (_: Exception) {
-            return null
-        }
-        val probeJson = try {
-            val root = JSONObject(xrayJson)
-            root.remove("stats")
-            root.remove("fakedns")
-            val inbounds = root.optJSONArray("inbounds") ?: JSONArray()
-            val newInbounds = JSONArray()
-            var hasSocks = false
-            for (i in 0 until inbounds.length()) {
-                val ib = inbounds.optJSONObject(i) ?: continue
-                if (ib.optString("protocol").equals("socks", ignoreCase = true)) {
-                    ib.put("port", freePort)
-                    ib.put("listen", "127.0.0.1")
-                    newInbounds.put(ib)
-                    hasSocks = true
-                }
-            }
-            if (!hasSocks) {
-                val socksIb = JSONObject()
-                socksIb.put("tag", "socks")
-                socksIb.put("port", freePort)
-                socksIb.put("listen", "127.0.0.1")
-                socksIb.put("protocol", "socks")
-                socksIb.put("settings", JSONObject().put("auth", "noauth").put("udp", false))
-                newInbounds.put(socksIb)
-            }
-            root.put("inbounds", newInbounds)
-            root.toString()
-        } catch (_: Exception) {
-            return null
-        }
-
-        var controller: libv2ray.CoreController? = null
-        return try {
-            xrayPingSemaphore.acquire()
-            controller = Libv2ray.newCoreController(object : CoreCallbackHandler {
-                override fun startup(): Long = 0L
-                override fun shutdown(): Long = 0L
-                override fun onEmitStatus(l: Long, s: String?): Long = 0L
-            })
-            controller.startLoop(probeJson, 0)
-
-            // Wait briefly for loopback SOCKS5 port to open (max ~900ms)
-            var ready = false
-            for (attempt in 0 until 18) {
-                try {
-                    Socket().use { s ->
-                        s.connect(InetSocketAddress("127.0.0.1", freePort), 60)
-                    }
-                    ready = true
-                    break
-                } catch (_: Exception) {
-                    Thread.sleep(50)
-                }
-            }
-            if (!ready) return null
-
-            val socksClient = OkHttpClient.Builder()
-                .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", freePort)))
-                .connectTimeout(4, TimeUnit.SECONDS)
-                .readTimeout(4, TimeUnit.SECONDS)
-                .build()
-
-            for (probeUrl in listOf(
-                "http://ip-api.com/json/?fields=status,countryCode",
-                "https://api.country.is/",
-                "https://ipwho.is/"
-            )) {
-                try {
-                    val req = Request.Builder().url(probeUrl).build()
-                    socksClient.newCall(req).execute().use { resp ->
-                        if (resp.isSuccessful) {
-                            val body = resp.body?.string() ?: return@use
-                            val j = JSONObject(body)
-                            val cc = (
-                                j.optString("country")
-                                    .ifBlank { j.optString("countryCode") }
-                                    .ifBlank { j.optString("country_code") }
-                            ).trim().uppercase()
-                            if (cc.length == 2 && cc != "ZZ") return cc
-                        }
-                    }
-                } catch (_: Exception) {
-                }
-            }
-            null
-        } catch (_: Exception) {
-            null
-        } finally {
-            try {
-                controller?.stopLoop()
-            } catch (_: Exception) {
-            }
-            xrayPingSemaphore.release()
-        }
     }
 
     private fun pingTcp(host: String, port: Int, timeoutMs: Int): Long? {

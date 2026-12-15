@@ -6,7 +6,6 @@ import {
   Check,
   ChevronDown,
   Download,
-  Globe2,
   Lock,
   MoreVertical,
   Pencil,
@@ -16,7 +15,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import {useMemo, useState} from 'react';
+import {type ReactNode, useMemo, useState} from 'react';
 import type {ProtocolFilter, SubscriptionItem, VpnConfig} from '../types/vpn.ts';
 import {getCountryInfo} from '../utils/countries.ts';
 import type {TranslationDict} from '../utils/i18n.ts';
@@ -36,13 +35,11 @@ interface ServerListScreenProps {
   countryOrder: string[];
   pingingIds: Set<string>;
   isPingingAll: boolean;
-  isDetectingExitIps?: boolean;
   onChangeProtocol: (p: ProtocolFilter) => void;
   onReorderCountry: (code: string, direction: 'up' | 'down', visibleOrder: string[]) => void;
   onSelectConfig: (cfg: VpnConfig) => void;
   onPingConfig: (cfg: VpnConfig) => void;
   onPingAll: (visibleConfigs: VpnConfig[]) => void;
-  onDetectExitIps?: (visibleConfigs: VpnConfig[]) => void;
   onEditConfig: (cfg: VpnConfig) => void;
   onExportConfig: (cfg: VpnConfig) => void;
   onDeleteConfig: (id: string) => void;
@@ -62,13 +59,11 @@ export function ServerListScreen({
   countryOrder,
   pingingIds,
   isPingingAll,
-  isDetectingExitIps = false,
   onChangeProtocol,
   onReorderCountry,
   onSelectConfig,
   onPingConfig,
   onPingAll,
-  onDetectExitIps,
   onEditConfig,
   onExportConfig,
   onDeleteConfig,
@@ -117,23 +112,29 @@ export function ServerListScreen({
     });
   }, [configs, protocolFilter, viewMode, searchQuery]);
 
-  const hasXrayVisible = useMemo(
-    () => filteredConfigs.some((c) => c.category === 'v2ray' || c.category === 'json'),
-    [filteredConfigs]
+  // V2ray and JSON configs group cleanly by protocol (no fake country detection)
+  const v2rayConfigs = useMemo(
+    () => (viewMode === 'only_subs' ? [] : filteredConfigs.filter((c) => c.category === 'v2ray')),
+    [filteredConfigs, viewMode]
   );
 
-  // Dedicated DoH list (outside country groups)
+  const jsonConfigs = useMemo(
+    () => (viewMode === 'only_subs' ? [] : filteredConfigs.filter((c) => c.category === 'json')),
+    [filteredConfigs, viewMode]
+  );
+
+  // Dedicated DoH list
   const dohConfigs = useMemo(
     () => (viewMode === 'only_subs' ? [] : filteredConfigs.filter((c) => c.category === 'doh')),
     [filteredConfigs, viewMode]
   );
 
-  // Country groups sorted by user's custom countryOrder first, then alphabetically
+  // Country groups only for explicit-country protocols (WireGuard & DNS)
   const countryGroups = useMemo(() => {
     if (viewMode === 'only_subs') return [];
     const map = new Map<string, VpnConfig[]>();
     for (const cfg of filteredConfigs) {
-      if (cfg.category === 'doh') continue;
+      if (cfg.category === 'doh' || cfg.category === 'v2ray' || cfg.category === 'json') continue;
       const code = cfg.countryCode || 'ZZ';
       const arr = map.get(code) || [];
       arr.push(cfg);
@@ -168,7 +169,7 @@ export function ServerListScreen({
     [countryGroups]
   );
 
-  // Subscription groups (only shown in 'only_subs' view)
+  // Subscription groups (only shown in Subs mode)
   const subscriptionGroups = useMemo(() => {
     if (viewMode !== 'only_subs') return [];
     return subscriptions
@@ -179,17 +180,25 @@ export function ServerListScreen({
       .filter((g) => g.items.length > 0);
   }, [subscriptions, filteredConfigs, viewMode]);
 
-  const selectedCountryKey = useMemo(() => {
+  const selectedGroupKey = useMemo(() => {
     const sel = configs.find((c) => c.id === selectedConfigId);
     if (!sel) return null;
+    if (sel.category === 'v2ray') return 'group_v2ray';
+    if (sel.category === 'json') return 'group_json';
     if (sel.category === 'doh') return 'doh_list';
     return `country_${sel.countryCode || 'ZZ'}`;
   }, [configs, selectedConfigId]);
 
+  const totalGroupsCount =
+    countryGroups.length +
+    (v2rayConfigs.length > 0 ? 1 : 0) +
+    (jsonConfigs.length > 0 ? 1 : 0) +
+    (dohConfigs.length > 0 ? 1 : 0);
+
   const toggleGroup = (key: string) => {
     setExpandedGroups((prev) => ({
       ...prev,
-      [key]: !(prev[key] ?? (countryGroups.length <= 3 || key === selectedCountryKey)),
+      [key]: !(prev[key] ?? (totalGroupsCount <= 2 || key === selectedGroupKey)),
     }));
   };
 
@@ -198,7 +207,7 @@ export function ServerListScreen({
     if (searchQuery.trim().length > 0) return true;
     if (key in expandedGroups) return expandedGroups[key];
     if (viewMode === 'only_subs') return subscriptionGroups.length <= 2;
-    return countryGroups.length <= 3 || key === selectedCountryKey;
+    return totalGroupsCount <= 2 || key === selectedGroupKey;
   };
 
   const renderConfigRow = (cfg: VpnConfig, keyPrefix: string) => {
@@ -219,11 +228,12 @@ export function ServerListScreen({
     return (
       <div
         key={`${keyPrefix}_${cfg.id}`}
-        className={`relative flex items-center justify-between gap-2 ps-12 pe-3 py-2.5 border-t border-black/5 dark:border-white/6 transition-colors ${
+        className="relative flex items-center justify-between gap-2 ps-11 pe-3 py-2.5 border-t border-black/5 dark:border-white/6 transition-colors"
+        style={
           isSelected
-            ? 'bg-emerald-500/[0.06] dark:bg-emerald-500/[0.09]'
-            : 'bg-black/[0.01] dark:bg-white/[0.015] hover:bg-black/[0.025] dark:hover:bg-white/[0.035]'
-        }`}
+            ? {backgroundColor: 'var(--app-accent-soft)'}
+            : undefined
+        }
       >
         {/* Main tappable selection row */}
         <button
@@ -232,7 +242,7 @@ export function ServerListScreen({
             setOpenMenuId(null);
             onSelectConfig(cfg);
           }}
-          className="flex-1 min-w-0 min-h-[40px] flex items-center gap-2.5 text-start cursor-pointer active:scale-[0.99] transition-transform"
+          className="flex-1 min-w-0 min-h-[40px] flex items-center gap-2.5 text-start cursor-pointer active:scale-[0.985] transition-transform duration-150"
         >
           <span
             className="w-2.5 h-2.5 rounded-full shrink-0 border-2 transition-colors"
@@ -262,13 +272,13 @@ export function ServerListScreen({
               )}
             </div>
             <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-              <span className="font-semibold text-slate-600 dark:text-slate-300">
+              <span className="font-semibold" style={{color: theme.accent}}>
                 {cfg.protocol}
               </span>
               {!cfg.secret && cfg.host && (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span className="truncate max-w-[145px] font-mono-num">{cfg.host}</span>
+                  <span className="truncate max-w-[165px] font-mono-num">{cfg.host}</span>
                 </>
               )}
               {cfg.secret && (
@@ -281,13 +291,13 @@ export function ServerListScreen({
           </div>
         </button>
 
-        {/* Clean Decluttered Right Actions: Ping Chip + More Menu (⋮) */}
+        {/* Ping Chip + More Menu (⋮) */}
         <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={() => onPingConfig(cfg)}
             title={t.ping}
-            className={`min-h-[32px] px-2.5 rounded-lg flex items-center justify-center text-[11px] font-mono-num transition-colors cursor-pointer ${
+            className={`min-h-[32px] px-2.5 rounded-lg flex items-center justify-center text-[11px] font-mono-num transition-all active:scale-95 cursor-pointer ${
               typeof cfg.latencyMs === 'number'
                 ? latencyColor
                 : 'hover:bg-black/5 dark:hover:bg-white/10 text-slate-400'
@@ -316,7 +326,7 @@ export function ServerListScreen({
 
         {/* Clean Floating Popover Menu */}
         {menuOpen && (
-          <div className="animate-modal-pop absolute end-3 top-11 z-40 min-w-[144px] rounded-xl border border-black/10 dark:border-white/15 bg-white dark:bg-[#1E252D] shadow-xl py-1 text-xs font-medium">
+          <div className="animate-modal-pop theme-surface absolute end-3 top-11 z-40 min-w-[144px] rounded-xl border shadow-xl py-1 text-xs font-medium">
             {!cfg.secret && (
               <>
                 <button
@@ -360,10 +370,65 @@ export function ServerListScreen({
     );
   };
 
+  const renderAnimatedGroup = (
+    key: string,
+    icon: string,
+    title: string,
+    subtitle: string,
+    items: VpnConfig[],
+    rightExtra?: ReactNode
+  ) => {
+    const open = isExpanded(key);
+    return (
+      <div key={key} className="theme-surface rounded-2xl border overflow-hidden shadow-xs">
+        <div className="flex items-center justify-between px-3.5 py-2.5 hover:bg-black/[0.015] dark:hover:bg-white/[0.03] transition-colors">
+          <button
+            type="button"
+            onClick={() => !reorderMode && toggleGroup(key)}
+            className="flex-1 min-h-[42px] flex items-center gap-3 text-start cursor-pointer min-w-0"
+          >
+            <span className="theme-surface-alt w-9 h-7 rounded-lg flex items-center justify-center text-lg shrink-0">
+              {icon}
+            </span>
+            <div className="min-w-0">
+              <div className="font-display font-semibold text-[14.5px] text-slate-900 dark:text-slate-100 truncate">
+                {title}
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono-num">
+                {subtitle}
+              </div>
+            </div>
+          </button>
+
+          {rightExtra || (
+            <button
+              type="button"
+              onClick={() => toggleGroup(key)}
+              aria-label="Toggle"
+              className="min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-500 shrink-0 cursor-pointer"
+            >
+              <ChevronDown
+                className={`w-5 h-5 transition-transform duration-300 ease-out ${
+                  open ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+          )}
+        </div>
+
+        <div className="accordion-panel" data-open={open}>
+          <div className="accordion-inner">
+            {open && items.map((cfg) => renderConfigRow(cfg, key))}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   return (
-    <div className="relative flex flex-col h-full bg-white dark:bg-[#141A21] pb-24 lg:pb-20">
-      {/* ExpressVPN Locations Header Bar */}
-      <div className="px-4 pt-3.5 pb-2.5 border-b border-black/8 dark:border-white/10 space-y-2.5">
+    <div className="relative flex flex-col h-full min-h-0">
+      {/* Unified Cohesive Locations Toolbar */}
+      <div className="theme-surface px-4 pt-3.5 pb-3 border-b space-y-2.5 shrink-0">
         <div className="flex items-center justify-between gap-2">
           <h2 className="font-display font-bold text-lg text-slate-900 dark:text-slate-100">
             {lang === 'fa' ? 'موقعیت‌های VPN' : 'VPN Locations'}
@@ -373,10 +438,10 @@ export function ServerListScreen({
               <button
                 type="button"
                 onClick={() => setReorderMode((prev) => !prev)}
-                className={`min-h-[36px] px-2.5 rounded-xl border text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer ${
+                className={`min-h-[34px] px-2.5 rounded-xl border text-xs font-semibold flex items-center gap-1 transition-all active:scale-95 cursor-pointer ${
                   reorderMode
                     ? 'text-white border-transparent'
-                    : 'border-black/10 dark:border-white/10 text-slate-700 dark:text-slate-200 hover:bg-black/[0.03] dark:hover:bg-white/10'
+                    : 'border-black/10 dark:border-white/10 text-slate-700 dark:text-slate-200'
                 }`}
                 style={reorderMode ? {backgroundColor: theme.connected} : undefined}
               >
@@ -389,25 +454,16 @@ export function ServerListScreen({
               </button>
             )}
 
-            {onDetectExitIps && hasXrayVisible && (
-              <button
-                type="button"
-                onClick={() => onDetectExitIps(filteredConfigs)}
-                disabled={isDetectingExitIps}
-                className="min-h-[36px] px-2.5 rounded-xl border border-black/10 dark:border-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1 hover:bg-black/[0.03] dark:hover:bg-white/10 disabled:opacity-45 cursor-pointer"
-              >
-                <Globe2 className={`w-3.5 h-3.5 ${isDetectingExitIps ? 'animate-spin' : ''}`} />
-                <span>{isDetectingExitIps ? t.detectingExitIp : t.detectExitIp}</span>
-              </button>
-            )}
-
             <button
               type="button"
               onClick={() => onPingAll(filteredConfigs)}
               disabled={isPingingAll || filteredConfigs.length === 0}
-              className="min-h-[36px] px-2.5 rounded-xl border border-black/10 dark:border-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 hover:bg-black/[0.03] dark:hover:bg-white/10 disabled:opacity-45 cursor-pointer"
+              className="theme-surface-alt min-h-[34px] px-2.5 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 active:scale-95 transition-transform disabled:opacity-45 cursor-pointer"
             >
-              <Activity className={`w-3.5 h-3.5 ${isPingingAll ? 'animate-pulse' : ''}`} />
+              <Activity
+                className={`w-3.5 h-3.5 ${isPingingAll ? 'animate-pulse' : ''}`}
+                style={{color: theme.accent}}
+              />
               <span>{isPingingAll ? t.pinging : t.pingAll}</span>
             </button>
 
@@ -418,7 +474,7 @@ export function ServerListScreen({
                 if (searchOpen) setSearchQuery('');
               }}
               aria-label="Search"
-              className="min-h-[36px] min-w-[36px] rounded-xl flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+              className="min-h-[34px] min-w-[34px] rounded-xl flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
             >
               {searchOpen ? <X className="w-4.5 h-4.5" /> : <Search className="w-4.5 h-4.5" />}
             </button>
@@ -435,13 +491,13 @@ export function ServerListScreen({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder={t.searchPlaceholder}
-              className="w-full min-h-[40px] ps-9 pe-3 rounded-xl border border-black/12 dark:border-white/12 bg-slate-50 dark:bg-white/5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
+              className="theme-surface-alt w-full min-h-[38px] ps-9 pe-3 rounded-xl border border-black/8 dark:border-white/10 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
             />
           </div>
         )}
 
-        {/* 3-Way View Segmented Bar: Countries / No Subs / Subs Only */}
-        <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-white/[0.06]">
+        {/* Unified Segmented View Bar (All / Manual / Subs) */}
+        <div className="theme-surface-alt grid grid-cols-3 gap-1 p-1 rounded-xl">
           {(
             [
               {id: 'countries', label: t.viewCountries},
@@ -458,12 +514,12 @@ export function ServerListScreen({
                   setViewMode(tab.id);
                   if (tab.id === 'only_subs') setReorderMode(false);
                 }}
-                className={`min-h-[32px] px-2 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                className={`min-h-[30px] px-2 rounded-lg text-xs font-semibold transition-all duration-200 cursor-pointer ${
                   active
-                    ? 'bg-white dark:bg-[#1E252D] text-slate-900 dark:text-white shadow-xs'
+                    ? 'theme-surface shadow-xs'
                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                 }`}
-                style={active ? {color: theme.connected} : undefined}
+                style={active ? {color: theme.accent} : undefined}
               >
                 {tab.label}
               </button>
@@ -471,8 +527,8 @@ export function ServerListScreen({
           })}
         </div>
 
-        {/* Protocol Tabs Strip */}
-        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-0.5">
+        {/* Clean Wrapping Protocol Grid (no horizontal cutoff) */}
+        <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
           {protocols.map((p) => {
             const active = protocolFilter === p.id;
             return (
@@ -480,10 +536,10 @@ export function ServerListScreen({
                 key={p.id}
                 type="button"
                 onClick={() => onChangeProtocol(p.id)}
-                className={`min-h-[30px] px-3 py-1 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-all cursor-pointer ${
+                className={`min-h-[30px] px-2 py-1 rounded-lg text-[11px] font-semibold text-center truncate transition-all duration-150 active:scale-95 cursor-pointer ${
                   active
                     ? 'text-white shadow-xs'
-                    : 'bg-slate-100 dark:bg-white/[0.06] text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-white/10'
+                    : 'theme-surface-alt text-slate-600 dark:text-slate-300'
                 }`}
                 style={active ? {backgroundColor: theme.accent} : undefined}
               >
@@ -494,9 +550,9 @@ export function ServerListScreen({
         </div>
       </div>
 
-      {/* Flat Hairline-Divided Accordions */}
+      {/* Smooth Momentum-Scrolling Server List */}
       <div
-        className="flex-1 overflow-y-auto divide-y divide-black/8 dark:divide-white/8"
+        className="flex-1 min-h-0 overflow-y-auto smooth-scroll p-3.5 pb-28 lg:pb-20 space-y-2.5"
         onClick={(e) => {
           if (openMenuId && !(e.target as HTMLElement).closest('button')) {
             setOpenMenuId(null);
@@ -520,170 +576,111 @@ export function ServerListScreen({
           </div>
         ) : (
           <>
-            {/* Country Accordions (Countries & No Subs modes) */}
+            {/* V2ray Group */}
+            {viewMode !== 'only_subs' &&
+              v2rayConfigs.length > 0 &&
+              renderAnimatedGroup(
+                'group_v2ray',
+                '⚡',
+                t.v2rayGroupTitle,
+                `${v2rayConfigs.length} ${lang === 'fa' ? 'سرور' : v2rayConfigs.length === 1 ? 'server' : 'servers'}`,
+                v2rayConfigs
+              )}
+
+            {/* JSON & Gaming Group */}
+            {viewMode !== 'only_subs' &&
+              jsonConfigs.length > 0 &&
+              renderAnimatedGroup(
+                'group_json',
+                '🎮',
+                t.jsonGroupTitle,
+                `${jsonConfigs.length} ${lang === 'fa' ? 'سرور' : jsonConfigs.length === 1 ? 'server' : 'servers'}`,
+                jsonConfigs
+              )}
+
+            {/* WireGuard & DNS Explicit Country Groups */}
             {viewMode !== 'only_subs' &&
               countryGroups.map(({code, info, items}, index) => {
                 const key = `country_${code}`;
-                const open = isExpanded(key);
                 const countryName = lang === 'fa' ? info.fa : info.en;
-                return (
-                  <div key={key} className="transition-all duration-200">
-                    <div className="flex items-center justify-between px-4 py-3 hover:bg-black/[0.015] dark:hover:bg-white/[0.03] transition-colors">
-                      <button
-                        type="button"
-                        onClick={() => !reorderMode && toggleGroup(key)}
-                        className="flex-1 min-h-[40px] flex items-center gap-3.5 text-start cursor-pointer min-w-0"
-                      >
-                        <span className="w-9 h-7 rounded-md bg-slate-100 dark:bg-white/10 flex items-center justify-center text-xl shrink-0">
-                          {info.flag}
-                        </span>
-                        <div className="min-w-0">
-                          <div className="font-display font-semibold text-[15px] text-slate-900 dark:text-slate-100 truncate">
-                            {countryName}
-                          </div>
-                          <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
-                            {items.length} {lang === 'fa' ? 'سرور' : items.length === 1 ? 'server' : 'servers'}
-                          </div>
-                        </div>
-                      </button>
-
-                      {reorderMode ? (
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            disabled={index === 0}
-                            onClick={() => onReorderCountry(code, 'up', visibleCountryOrder)}
-                            aria-label="Move up"
-                            className="min-h-[36px] min-w-[36px] rounded-xl border border-black/10 dark:border-white/10 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-30 cursor-pointer active:scale-90 transition-transform"
-                          >
-                            <ArrowUp className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={index === countryGroups.length - 1}
-                            onClick={() => onReorderCountry(code, 'down', visibleCountryOrder)}
-                            aria-label="Move down"
-                            className="min-h-[36px] min-w-[36px] rounded-xl border border-black/10 dark:border-white/10 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-30 cursor-pointer active:scale-90 transition-transform"
-                          >
-                            <ArrowDown className="w-4 h-4" />
-                          </button>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => toggleGroup(key)}
-                          aria-label="Toggle"
-                          className="min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-500 shrink-0 cursor-pointer"
-                        >
-                          <ChevronDown
-                            className={`w-5 h-5 transition-transform duration-200 ${
-                              open ? 'rotate-180' : ''
-                            }`}
-                          />
-                        </button>
-                      )}
-                    </div>
-
-                    {open && (
-                      <div className="animate-fade-slide">
-                        {items.map((cfg) => renderConfigRow(cfg, key))}
-                      </div>
-                    )}
+                const rightExtra = reorderMode ? (
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      disabled={index === 0}
+                      onClick={() => onReorderCountry(code, 'up', visibleCountryOrder)}
+                      aria-label="Move up"
+                      className="min-h-[34px] min-w-[34px] rounded-xl border border-black/10 dark:border-white/10 flex items-center justify-center text-slate-700 dark:text-slate-200 disabled:opacity-30 cursor-pointer active:scale-90 transition-transform"
+                    >
+                      <ArrowUp className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={index === countryGroups.length - 1}
+                      onClick={() => onReorderCountry(code, 'down', visibleCountryOrder)}
+                      aria-label="Move down"
+                      className="min-h-[34px] min-w-[34px] rounded-xl border border-black/10 dark:border-white/10 flex items-center justify-center text-slate-700 dark:text-slate-200 disabled:opacity-30 cursor-pointer active:scale-90 transition-transform"
+                    >
+                      <ArrowDown className="w-4 h-4" />
+                    </button>
                   </div>
+                ) : undefined;
+
+                return renderAnimatedGroup(
+                  key,
+                  info.flag,
+                  countryName,
+                  `${items.length} ${lang === 'fa' ? 'سرور' : items.length === 1 ? 'server' : 'servers'}`,
+                  items,
+                  rightExtra
                 );
               })}
 
-            {/* Dedicated DoH Endpoints List */}
-            {viewMode !== 'only_subs' && dohConfigs.length > 0 && (
-              <div>
-                <button
-                  type="button"
-                  onClick={() => toggleGroup('doh_list')}
-                  className="w-full min-h-[62px] px-4 py-3 flex items-center justify-between gap-3 text-start hover:bg-black/[0.015] dark:hover:bg-white/[0.03] cursor-pointer"
-                >
-                  <div className="flex items-center gap-3.5 min-w-0">
-                    <span className="w-9 h-7 rounded-md bg-slate-100 dark:bg-white/10 flex items-center justify-center text-base shrink-0">
-                      🛡️
-                    </span>
-                    <div className="min-w-0">
-                      <div className="font-display font-semibold text-[15px] text-slate-900 dark:text-slate-100">
-                        {t.dohSectionTitle}
-                      </div>
-                      <div className="text-xs text-slate-500 dark:text-slate-400 font-mono-num">
-                        {dohConfigs.length} {lang === 'fa' ? 'مورد' : 'endpoints'}
-                      </div>
-                    </div>
-                  </div>
-                  <ChevronDown
-                    className={`w-5 h-5 text-slate-500 shrink-0 transition-transform duration-200 ${
-                      isExpanded('doh_list') ? 'rotate-180' : ''
-                    }`}
-                  />
-                </button>
-                {isExpanded('doh_list') && (
-                  <div className="animate-fade-slide">
-                    {dohConfigs.map((cfg) => renderConfigRow(cfg, 'doh'))}
-                  </div>
-                )}
-              </div>
-            )}
+            {/* DoH Endpoints */}
+            {viewMode !== 'only_subs' &&
+              dohConfigs.length > 0 &&
+              renderAnimatedGroup(
+                'doh_list',
+                '🛡️',
+                t.dohSectionTitle,
+                `${dohConfigs.length} ${lang === 'fa' ? 'مورد' : 'endpoints'}`,
+                dohConfigs
+              )}
 
-            {/* Subscription Groups (Only shown in Subs Only mode — never duplicated below countries) */}
+            {/* Subscription Groups (Only shown in Subs mode) */}
             {viewMode === 'only_subs' &&
               subscriptionGroups.map(({sub, items}) => {
                 const key = `sub_${sub.id}`;
                 const open = isExpanded(key);
-                return (
-                  <div key={key}>
-                    <div className="flex items-center justify-between px-4 py-3">
-                      <button
-                        type="button"
-                        onClick={() => toggleGroup(key)}
-                        className="flex-1 min-h-[40px] flex items-center gap-3.5 text-start cursor-pointer min-w-0"
-                      >
-                        <span className="w-9 h-7 rounded-md bg-slate-100 dark:bg-white/10 flex items-center justify-center text-base shrink-0">
-                          📡
-                        </span>
-                        <div className="min-w-0">
-                          <div className="font-display font-semibold text-[15px] text-slate-900 dark:text-slate-100 truncate">
-                            {sub.name}
-                          </div>
-                          <div className="text-xs text-slate-500 dark:text-slate-400">
-                            {t.subscriptionGroupBadge} · {items.length}
-                          </div>
-                        </div>
-                      </button>
-
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => onRefreshSub(sub)}
-                          aria-label="Refresh"
-                          className="min-h-[36px] min-w-[36px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
-                        >
-                          <RefreshCw
-                            className={`w-4 h-4 ${sub.status === 'updating' ? 'animate-spin' : ''}`}
-                          />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => toggleGroup(key)}
-                          aria-label="Toggle"
-                          className="min-h-[36px] min-w-[36px] rounded-xl flex items-center justify-center text-slate-500 cursor-pointer"
-                        >
-                          <ChevronDown
-                            className={`w-5 h-5 transition-transform duration-200 ${
-                              open ? 'rotate-180' : ''
-                            }`}
-                          />
-                        </button>
-                      </div>
-                    </div>
-                    {open && (
-                      <div className="animate-fade-slide">
-                        {items.map((cfg) => renderConfigRow(cfg, key))}
-                      </div>
-                    )}
+                return renderAnimatedGroup(
+                  key,
+                  '📡',
+                  sub.name,
+                  `${t.subscriptionGroupBadge} · ${items.length}`,
+                  items,
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => onRefreshSub(sub)}
+                      aria-label="Refresh"
+                      className="min-h-[36px] min-w-[36px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={`w-4 h-4 ${sub.status === 'updating' ? 'animate-spin' : ''}`}
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleGroup(key)}
+                      aria-label="Toggle"
+                      className="min-h-[36px] min-w-[36px] rounded-xl flex items-center justify-center text-slate-500 cursor-pointer"
+                    >
+                      <ChevronDown
+                        className={`w-5 h-5 transition-transform duration-300 ease-out ${
+                          open ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
                   </div>
                 );
               })}
@@ -697,7 +694,7 @@ export function ServerListScreen({
           type="button"
           onClick={onOpenFab}
           aria-label={t.addConfigTitle}
-          className="w-14 h-14 rounded-full text-white shadow-xl flex items-center justify-center transition-transform duration-150 hover:scale-105 active:scale-95 cursor-pointer"
+          className="w-14 h-14 rounded-full text-white shadow-xl flex items-center justify-center transition-transform duration-150 hover:scale-105 active:scale-90 cursor-pointer"
           style={{
             backgroundColor: theme.accent,
             boxShadow: `0 10px 25px -4px ${theme.accent}70`,
