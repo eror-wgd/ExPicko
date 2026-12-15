@@ -80,7 +80,14 @@ jobs:
           fi
           curl -fSL -L "$HEV_AAR_URL" -o android/app/libs/hev-socks5-tunnel.aar
 
-          ls -lh android/app/libs/
+          echo "Fetching geoip.dat and geosite.dat for Xray routing..."
+          mkdir -p android/app/src/main/assets
+          curl -fSL -L "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat" \
+            -o android/app/src/main/assets/geoip.dat
+          curl -fSL -L "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat" \
+            -o android/app/src/main/assets/geosite.dat
+
+          ls -lh android/app/libs/ android/app/src/main/assets/
 
       - name: Build Debug APK with Gradle
         working-directory: android

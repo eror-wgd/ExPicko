@@ -205,10 +205,17 @@ export function buildXrayConfigJson(cfg: VpnConfig, settings: V2raySettings): st
     });
   }
 
-  // If JSON & Gaming config, preserve user's custom outbounds/routing while ensuring local socks inbound + DNS
+  // If JSON & Gaming config, preserve user's custom outbounds/routing while ensuring our local socks inbound + DNS
   if (cfg.protocol === 'Json') {
     try {
       const custom = JSON.parse(cfg.rawContent) as Record<string, unknown>;
+      const targetSocksPort = settings.socksPort || 10808;
+      const customInbounds = Array.isArray(custom.inbounds)
+        ? (custom.inbounds as Array<Record<string, unknown>>).filter((ib) => {
+            const proto = String(ib.protocol || '').toLowerCase();
+            return proto !== 'socks' && proto !== 'tun' && ib.port !== targetSocksPort;
+          })
+        : [];
       const merged = {
         ...custom,
         stats: custom.stats || {},
@@ -216,7 +223,7 @@ export function buildXrayConfigJson(cfg: VpnConfig, settings: V2raySettings): st
           levels: {'8': {handshake: 4, connIdle: 300, uplinkOnly: 1, downlinkOnly: 1}},
           system: {statsOutboundUplink: true, statsOutboundDownlink: true},
         },
-        inbounds: Array.isArray(custom.inbounds) && custom.inbounds.length > 0 ? custom.inbounds : inbounds,
+        inbounds: [...inbounds, ...customInbounds],
         dns: custom.dns || {
           servers: [settings.vpnDns || '9.9.9.9'],
           queryStrategy: settings.preferIpv6 ? 'UseIP' : 'UseIPv4',
@@ -234,7 +241,15 @@ export function buildXrayConfigJson(cfg: VpnConfig, settings: V2raySettings): st
   if (settings.bypassLanMode !== 'Do not bypass' || settings.routingMode !== 'Global') {
     rules.push({
       type: 'field',
-      ip: ['geoip:private'],
+      ip: [
+        '10.0.0.0/8',
+        '172.16.0.0/12',
+        '192.168.0.0/16',
+        '127.0.0.0/8',
+        '169.254.0.0/16',
+        'fc00::/7',
+        'fe80::/10',
+      ],
       outboundTag: 'direct',
     });
   }

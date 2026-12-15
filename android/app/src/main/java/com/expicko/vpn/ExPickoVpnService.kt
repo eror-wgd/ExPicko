@@ -22,6 +22,9 @@ import libv2ray.CoreController
 import libv2ray.Libv2ray
 import org.json.JSONObject
 import java.io.File
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 
 class ExPickoVpnService : VpnService() {
 
@@ -310,6 +313,24 @@ class ExPickoVpnService : VpnService() {
         }
 
         if (wgStarted) {
+            // Trigger an immediate DNS packet through the WireGuard TUN so handshake happens right away
+            serviceScope.launch {
+                try {
+                    val probeQuery = byteArrayOf(
+                        0x19, 0x20, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                        0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x03, 0x63, 0x6f, 0x6d,
+                        0x00, 0x00, 0x01, 0x00, 0x01
+                    )
+                    DatagramSocket().use { sock ->
+                        sock.soTimeout = 1500
+                        sock.send(DatagramPacket(probeQuery, probeQuery.size, InetAddress.getByName("1.1.1.1"), 53))
+                        val resp = ByteArray(512)
+                        sock.receive(DatagramPacket(resp, resp.size))
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
             // Monitor handshake / real download RX for up to 3.5 seconds
             var gotDownload = false
             for (attempt in 0 until 7) {
@@ -389,6 +410,9 @@ class ExPickoVpnService : VpnService() {
             .addAddress("10.10.14.1", 24)
             .addRoute("10.10.14.2", 32)
             .addDnsServer("10.10.14.2")
+            .addAddress("fd00:10:10::1", 64)
+            .addRoute("fd00:10:10::2", 128)
+            .addDnsServer("fd00:10:10::2")
             .addDisallowedApplication(packageName)
 
         val pfd = builder.establish() ?: throw IllegalStateException("Failed to establish DNS TUN")
@@ -402,6 +426,12 @@ class ExPickoVpnService : VpnService() {
             dnsServers = dnsServers
         )
         dnsLoop = loop
+
+        if (!loop.probeConnection()) {
+            throw IllegalStateException(
+                if (mode == "DOH") "DoH server unreachable" else "DNS server unreachable"
+            )
+        }
         loop.start()
 
         val activeDnsLabel = if (mode == "DOH") {
@@ -416,7 +446,9 @@ class ExPickoVpnService : VpnService() {
                 status = "connected",
                 configId = configId,
                 wgFallbackToDns = wgFallback,
-                activeDnsUsed = activeDnsLabel
+                activeDnsUsed = activeDnsLabel,
+                rxBytes = loop.rxBytes.get(),
+                txBytes = loop.txBytes.get()
             )
         )
 

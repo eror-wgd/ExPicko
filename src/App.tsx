@@ -1,4 +1,4 @@
-import {Globe2, Link2, Moon, Shield, Sliders, Sun} from 'lucide-react';
+import {Globe2, Link2, Moon, Shield, Sliders, Sun, X} from 'lucide-react';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {AddConfigModals, type ModalMode} from './components/AddConfigModals.tsx';
 import {BrandMark} from './components/BrandMark.tsx';
@@ -133,7 +133,7 @@ export default function App() {
   const showToast = useCallback((msg: string, isError = false) => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     setToast({msg, isError});
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), isError ? 5200 : 3200);
   }, []);
 
   // Resolve countries via GeoIP for configs whose remark didn't reveal a country
@@ -367,6 +367,11 @@ export default function App() {
     [configs, selectedConfigId]
   );
 
+  const countryCount = useMemo(
+    () => new Set(configs.map((c) => c.countryCode).filter((cc) => cc && cc !== 'ZZ')).size,
+    [configs]
+  );
+
   const lastErrorTsRef = useRef<number>(0);
 
   // Subscribe to real Android VpnService events & traffic stats when running in APK
@@ -577,11 +582,21 @@ export default function App() {
       style={appBackgroundStyle}
       className="min-h-screen text-slate-900 dark:text-slate-100 transition-colors duration-200 flex flex-col"
     >
-      {/* Top Bar (Clean ExpressVPN Header) */}
-      <header className="sticky top-0 z-30 h-14 px-4 sm:px-6 border-b border-black/8 dark:border-white/10 backdrop-blur-md bg-white/80 dark:bg-black/40 flex items-center justify-between gap-4">
+      {/* Top Bar (Blends seamlessly into ExpressVPN arch hero on mobile Home tab) */}
+      <header
+        className={`sticky top-0 z-30 h-14 px-4 sm:px-6 flex items-center justify-between gap-4 transition-colors ${
+          activeTab === 'home'
+            ? 'bg-transparent border-b border-transparent text-white lg:border-black/8 lg:dark:border-white/10 lg:backdrop-blur-md lg:bg-white/80 lg:dark:bg-black/40 lg:text-slate-900 lg:dark:text-slate-100'
+            : 'border-b border-black/8 dark:border-white/10 backdrop-blur-md bg-white/80 dark:bg-black/40'
+        }`}
+      >
         <div className="flex items-center gap-2.5 shrink-0">
           <BrandMark size={32} />
-          <span className="font-display font-bold text-base tracking-tight whitespace-nowrap shrink-0">
+          <span
+            className={`font-display font-bold text-base tracking-tight whitespace-nowrap shrink-0 ${
+              activeTab === 'home' ? 'drop-shadow-xs lg:drop-shadow-none' : ''
+            }`}
+          >
             {t.appName}
           </span>
         </div>
@@ -620,7 +635,11 @@ export default function App() {
             type="button"
             onClick={() => setDarkMode(!darkMode)}
             aria-label={t.darkModeLabel}
-            className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+            className={`min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center cursor-pointer ${
+              activeTab === 'home'
+                ? 'text-white hover:bg-white/15 lg:text-slate-600 lg:dark:text-slate-300 lg:hover:bg-black/5 lg:dark:hover:bg-white/10'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10'
+            }`}
           >
             {darkMode ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
           </button>
@@ -644,6 +663,14 @@ export default function App() {
             connection={connection}
             protocolFilter={protocolFilter}
             v2raySettings={v2raySettings}
+            configsCount={configs.length}
+            countryCount={countryCount}
+            isPingingSelected={selectedConfig ? pingingIds.has(selectedConfig.id) : false}
+            onPingSelected={() => {
+              if (selectedConfig) {
+                void pingSingleConfig(selectedConfig);
+              }
+            }}
             onChangeProtocol={setProtocolFilter}
             onToggleConnect={handleToggleConnect}
             onOpenLocations={() => {
@@ -836,12 +863,24 @@ export default function App() {
       {/* Offline Banner */}
       <OfflineIndicator t={t} />
 
-      {/* Toast Notification */}
+      {/* Toast Notification (Responsive wrap + dismiss button so long core messages never clip) */}
       {toast && (
-        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-[60] px-4 py-2.5 rounded-2xl shadow-xl text-xs font-semibold text-white whitespace-nowrap bg-slate-900 dark:bg-slate-800 border border-white/10">
-          <span className={toast.isError ? 'text-rose-400' : 'text-emerald-400'}>
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-[60] w-[min(92vw,420px)] px-4 py-3 rounded-2xl shadow-2xl text-xs font-semibold text-white bg-slate-900/95 dark:bg-slate-800/95 backdrop-blur-md border border-white/15 flex items-start justify-between gap-2.5">
+          <span
+            className={`break-words leading-relaxed flex-1 ${
+              toast.isError ? 'text-rose-300' : 'text-emerald-300'
+            }`}
+          >
             {toast.msg}
           </span>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            aria-label={t.close}
+            className="shrink-0 p-0.5 rounded-lg text-white/60 hover:text-white hover:bg-white/10 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
       )}
     </div>

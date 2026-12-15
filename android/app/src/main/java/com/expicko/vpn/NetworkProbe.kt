@@ -29,7 +29,22 @@ object NetworkProbe {
         synchronized(this) {
             if (xrayInited) return
             try {
-                Libv2ray.initCoreEnv(context.applicationContext.filesDir.absolutePath, "")
+                val appCtx = context.applicationContext
+                val assetDir = appCtx.filesDir
+                for (datName in listOf("geoip.dat", "geosite.dat")) {
+                    val outFile = java.io.File(assetDir, datName)
+                    if (!outFile.exists() || outFile.length() == 0L) {
+                        try {
+                            appCtx.assets.open(datName).use { input ->
+                                outFile.outputStream().use { output ->
+                                    input.copyTo(output)
+                                }
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                Libv2ray.initCoreEnv(assetDir.absolutePath, "")
                 xrayInited = true
             } catch (_: Exception) {
             }
@@ -211,7 +226,9 @@ object NetworkProbe {
                 .build()
             val start = System.nanoTime()
             httpClient.newCall(req).execute().use { resp ->
-                if (resp.code >= 500) return null
+                if (!resp.isSuccessful) return null
+                val bytes = resp.body?.bytes() ?: return null
+                if (bytes.size < 12) return null
                 maxOf(1L, (System.nanoTime() - start) / 1_000_000L)
             }
         } catch (_: Exception) {
