@@ -6,3 +6,11 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Android build outputs & downloaded native cores (fetched by GitHub Actions)
+android/.gradle/
+android/local.properties
+android/app/build/
+android/app/libs/*.aar
+android/app/src/main/assets/www/
+

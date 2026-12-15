@@ -3,6 +3,7 @@ import {useState} from 'react';
 import {createPortal} from 'react-dom';
 import {useOnlineStatus, usePWAInstall} from '../hooks/usePWAInstall.ts';
 import type {TranslationDict} from '../utils/i18n.ts';
+import {isNativeAndroid} from '../utils/nativeBridge.ts';
 import type {ThemePalette} from '../utils/themes.ts';
 
 interface PWAInstallButtonProps {
@@ -14,7 +15,7 @@ export function PWAInstallButton({t, theme}: PWAInstallButtonProps) {
   const {isInstallable, isInstalled, isIOS, install} = usePWAInstall();
   const [showGuide, setShowGuide] = useState(false);
 
-  if (isInstalled) {
+  if (isInstalled || isNativeAndroid()) {
     return null;
   }
 

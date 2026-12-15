@@ -1,0 +1,222 @@
+package com.expicko.vpn
+
+import libv2ray.Libv2ray
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.util.concurrent.TimeUnit
+
+object NetworkProbe {
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .build()
+
+    fun ping(payloadJson: String): String {
+        val out = JSONObject()
+        try {
+            val req = JSONObject(payloadJson)
+            val protocol = req.optString("protocol")
+            val category = req.optString("category")
+            val host = req.optString("host")
+            val port = req.optInt("port", 443)
+
+            when {
+                protocol == "DoH" -> {
+                    val dohUrl = req.optString("dohUrl")
+                    val ms = pingDoh(dohUrl)
+                    out.put("ok", ms != null)
+                    out.put("latencyMs", ms ?: JSONObject.NULL)
+                    out.put("usedDnsFallback", false)
+                }
+                protocol == "DNS" -> {
+                    val (dnsHost, dnsPort) = parseHostPort(req.optString("dnsPrimary"), host, port.takeIf { it > 0 } ?: 53)
+                    val ms = pingUdpDns(dnsHost, dnsPort) ?: pingTcp(dnsHost, dnsPort, 2200)
+                    out.put("ok", ms != null)
+                    out.put("latencyMs", ms ?: JSONObject.NULL)
+                    out.put("usedDnsFallback", false)
+                }
+                protocol == "WireGuard" -> {
+                    val epMs = pingTcp(host, port.takeIf { it > 0 } ?: 51820, 1800)
+                    if (epMs != null) {
+                        out.put("ok", true)
+                        out.put("latencyMs", epMs)
+                        out.put("usedDnsFallback", false)
+                    } else {
+                        val firstDns = req.optString("wgDns", "9.9.9.9").split(",")[0].trim()
+                        val (fbHost, fbPort) = parseHostPort(firstDns, "9.9.9.9", 53)
+                        val fbMs = pingUdpDns(fbHost, fbPort) ?: pingTcp(fbHost, fbPort, 2000)
+                        out.put("ok", fbMs != null)
+                        out.put("latencyMs", fbMs ?: JSONObject.NULL)
+                        out.put("usedDnsFallback", fbMs != null)
+                    }
+                }
+                category == "v2ray" || category == "json" -> {
+                    val xrayJson = req.optString("xrayJson")
+                    val delay = if (xrayJson.isNotBlank()) {
+                        try {
+                            Libv2ray.measureOutboundDelay(xrayJson, "https://www.gstatic.com/generate_204")
+                        } catch (_: Exception) {
+                            -1L
+                        }
+                    } else -1L
+                    if (delay > 0) {
+                        out.put("ok", true)
+                        out.put("latencyMs", delay)
+                        out.put("usedDnsFallback", false)
+                    } else {
+                        val tcpMs = pingTcp(host, port.takeIf { it > 0 } ?: 443, 2500)
+                        out.put("ok", tcpMs != null)
+                        out.put("latencyMs", tcpMs ?: JSONObject.NULL)
+                        out.put("usedDnsFallback", false)
+                    }
+                }
+                else -> {
+                    val tcpMs = pingTcp(host, port.takeIf { it > 0 } ?: 443, 2500)
+                    out.put("ok", tcpMs != null)
+                    out.put("latencyMs", tcpMs ?: JSONObject.NULL)
+                    out.put("usedDnsFallback", false)
+                }
+            }
+        } catch (_: Exception) {
+            out.put("ok", false)
+            out.put("latencyMs", JSONObject.NULL)
+            out.put("usedDnsFallback", false)
+        }
+        return out.toString()
+    }
+
+    fun fetchSubscription(url: String): String {
+        val out = JSONObject()
+        return try {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "v2rayNG/1.9.16")
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    out.put("ok", false)
+                } else {
+                    out.put("ok", true)
+                    out.put("content", resp.body?.string() ?: "")
+                }
+            }
+            out.toString()
+        } catch (_: Exception) {
+            out.put("ok", false)
+            out.toString()
+        }
+    }
+
+    fun geoip(hostsJson: String): String {
+        val out = JSONObject()
+        try {
+            val arr = JSONArray(hostsJson)
+            for (i in 0 until minOf(arr.length(), 30)) {
+                val host = arr.optString(i).trim()
+                if (host.isEmpty()) continue
+                try {
+                    val ip = InetAddress.getByName(host).hostAddress ?: continue
+                    val req = Request.Builder()
+                        .url("http://ip-api.com/json/$ip?fields=status,countryCode")
+                        .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val body = resp.body?.string() ?: return@use
+                            val j = JSONObject(body)
+                            if (j.optString("status") == "success") {
+                                val cc = j.optString("countryCode").uppercase()
+                                if (cc.length == 2) out.put(host, cc)
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return out.toString()
+    }
+
+    private fun pingTcp(host: String, port: Int, timeoutMs: Int): Long? {
+        if (host.isBlank() || port !in 1..65535) return null
+        return try {
+            val start = System.nanoTime()
+            Socket().use { s ->
+                s.connect(InetSocketAddress(host, port), timeoutMs)
+            }
+            maxOf(1L, (System.nanoTime() - start) / 1_000_000L)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun pingUdpDns(host: String, port: Int): Long? {
+        if (host.isBlank() || port !in 1..65535) return null
+        return try {
+            val query = byteArrayOf(
+                0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x01, 0x00, 0x01
+            )
+            val addr = InetAddress.getByName(host)
+            DatagramSocket().use { sock ->
+                sock.soTimeout = 2200
+                val start = System.nanoTime()
+                sock.send(DatagramPacket(query, query.size, addr, port))
+                val resp = ByteArray(512)
+                sock.receive(DatagramPacket(resp, resp.size))
+                maxOf(1L, (System.nanoTime() - start) / 1_000_000L)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun pingDoh(dohUrl: String): Long? {
+        if (!dohUrl.startsWith("https://")) return null
+        return try {
+            val dnsQuery = byteArrayOf(
+                0xab.toByte(), 0xcd.toByte(), 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x03, 0x63, 0x6f, 0x6d, 0x00, 0x00, 0x01, 0x00, 0x01
+            )
+            val req = Request.Builder()
+                .url(dohUrl)
+                .post(dnsQuery.toRequestBody("application/dns-message".toMediaType()))
+                .header("Accept", "application/dns-message")
+                .build()
+            val start = System.nanoTime()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.code >= 500) return null
+                maxOf(1L, (System.nanoTime() - start) / 1_000_000L)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun parseHostPort(endpoint: String, fallbackHost: String, fallbackPort: Int): Pair<String, Int> {
+        val clean = endpoint.trim()
+        if (clean.isEmpty()) return Pair(fallbackHost, fallbackPort)
+        val bracketMatch = Regex("^\\[([^\\]]+)\\]:?(\\d{1,5})?$").find(clean)
+        if (bracketMatch != null) {
+            val h = bracketMatch.groupValues[1]
+            val p = bracketMatch.groupValues[2].toIntOrNull() ?: fallbackPort
+            return Pair(h, p)
+        }
+        val colonIdx = clean.lastIndexOf(':')
+        if (colonIdx > 0 && clean.count { it == ':' } == 1) {
+            val h = clean.substring(0, colonIdx)
+            val p = clean.substring(colonIdx + 1).toIntOrNull() ?: fallbackPort
+            return Pair(h, p)
+        }
+        return Pair(clean, fallbackPort)
+    }
+}

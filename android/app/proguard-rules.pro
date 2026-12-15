@@ -1,0 +1,4 @@
+-keep class com.expicko.vpn.** { *; }
+-keep class libv2ray.** { *; }
+-keep class hev.htproxy.** { *; }
+-keep class com.wireguard.** { *; }

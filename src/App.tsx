@@ -18,6 +18,16 @@ import {
   type VpnConfig,
 } from './types/vpn.ts';
 import {getLanguageDir, getTranslations} from './utils/i18n.ts';
+import {
+  isNativeAndroid,
+  nativeFetchSubscription,
+  nativeGeoip,
+  nativeGetVpnState,
+  nativePing,
+  nativeStartVpn,
+  nativeStopVpn,
+  type NativeVpnEvent,
+} from './utils/nativeBridge.ts';
 import {extractHostPortFromDns, parseSubscriptionPayload} from './utils/parsers.ts';
 import {EXPRESS_THEMES} from './utils/themes.ts';
 
@@ -133,14 +143,19 @@ export default function App() {
       .map((c) => c.host);
     if (unknownHosts.length === 0) return;
     try {
-      const res = await fetch('/api/geoip', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({hosts: unknownHosts}),
-      });
-      if (!res.ok) return;
-      const data = (await res.json()) as {results?: Record<string, string>};
-      const map = data.results || {};
+      let map: Record<string, string> = {};
+      if (isNativeAndroid()) {
+        map = nativeGeoip(unknownHosts);
+      } else {
+        const res = await fetch('/api/geoip', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({hosts: unknownHosts}),
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as {results?: Record<string, string>};
+        map = data.results || {};
+      }
       if (Object.keys(map).length === 0) return;
 
       const targetIds = new Set(newConfigs.map((c) => c.id));
@@ -169,20 +184,30 @@ export default function App() {
     [enrichCountriesViaGeoIp]
   );
 
+  const fetchSubRaw = useCallback(async (url: string): Promise<string | null> => {
+    if (isNativeAndroid()) {
+      const res = nativeFetchSubscription(url);
+      return res.ok ? res.content || '' : null;
+    }
+    const res = await fetch('/api/fetch-subscription', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({url}),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {content?: string};
+    return data.content || '';
+  }, []);
+
   const refreshSubscription = useCallback(
     async (sub: SubscriptionItem) => {
       setSubscriptions((prev) =>
         prev.map((s) => (s.id === sub.id ? {...s, status: 'updating'} : s))
       );
       try {
-        const res = await fetch('/api/fetch-subscription', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({url: sub.url}),
-        });
-        if (!res.ok) throw new Error('Fetch failed');
-        const data = (await res.json()) as {content?: string};
-        const parsed = parseSubscriptionPayload(data.content || '', sub.id, sub.name);
+        const content = await fetchSubRaw(sub.url);
+        if (content === null) throw new Error('Fetch failed');
+        const parsed = parseSubscriptionPayload(content, sub.id, sub.name);
 
         setConfigs((prev) => [...prev.filter((c) => c.subscriptionId !== sub.id), ...parsed]);
         setSubscriptions((prev) =>
@@ -199,23 +224,18 @@ export default function App() {
         );
       }
     },
-    [enrichCountriesViaGeoIp]
+    [enrichCountriesViaGeoIp, fetchSubRaw]
   );
 
   const handleAddSubscription = useCallback(
     async (name: string, url: string) => {
       const id = `sub_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-      const res = await fetch('/api/fetch-subscription', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({url}),
-      });
-      if (!res.ok) {
+      const content = await fetchSubRaw(url);
+      if (content === null) {
         showToast(t.invalidFormat, true);
         return;
       }
-      const data = (await res.json()) as {content?: string};
-      const parsed = parseSubscriptionPayload(data.content || '', id, name);
+      const parsed = parseSubscriptionPayload(content, id, name);
       if (parsed.length === 0) {
         showToast(t.invalidFormat, true);
         return;
@@ -234,7 +254,7 @@ export default function App() {
       handleAddConfigs(parsed);
       showToast(`${t.importSuccess} (${parsed.length})`);
     },
-    [handleAddConfigs, showToast, t.importSuccess, t.invalidFormat]
+    [fetchSubRaw, handleAddConfigs, showToast, t.importSuccess, t.invalidFormat]
   );
 
   // Auto-update subscriptions every time the app is launched
@@ -254,37 +274,49 @@ export default function App() {
     async (cfg: VpnConfig): Promise<{ok: boolean; latencyMs: number | null; usedDnsFallback: boolean}> => {
       setPingingIds((prev) => new Set(prev).add(cfg.id));
       try {
-        let body: Record<string, unknown> = {host: cfg.host, port: cfg.port, mode: 'tcp'};
-        if (cfg.protocol === 'DoH') {
-          body = {mode: 'doh', dohUrl: cfg.dohUrl || cfg.rawContent};
-        } else if (cfg.protocol === 'DNS') {
-          body = {mode: 'dns', host: cfg.host, port: cfg.port || 53};
-        } else if (cfg.protocol === 'WireGuard') {
-          const firstDns = (cfg.wireguard?.dns || v2raySettings.vpnDns || '9.9.9.9')
-            .split(',')[0]
-            .trim();
-          const {host: fbHost, port: fbPort} = extractHostPortFromDns(firstDns);
-          body = {
-            mode: 'wireguard',
-            host: cfg.host,
-            port: cfg.port || 51820,
-            dnsFallbackHost: fbHost,
-            dnsFallbackPort: fbPort,
-          };
-        }
+        let latencyMs: number | null = null;
+        let usedDnsFallback = false;
+        let ok = false;
 
-        const res = await fetch('/api/ping', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify(body),
-        });
-        const data = (await res.json()) as {
-          ok?: boolean;
-          latencyMs?: number | null;
-          usedDnsFallback?: boolean;
-        };
-        const latencyMs = typeof data.latencyMs === 'number' ? data.latencyMs : null;
-        const usedDnsFallback = Boolean(data.usedDnsFallback);
+        if (isNativeAndroid()) {
+          const nativeRes = await nativePing(cfg, v2raySettings);
+          latencyMs = nativeRes.latencyMs;
+          usedDnsFallback = nativeRes.usedDnsFallback;
+          ok = nativeRes.ok;
+        } else {
+          let body: Record<string, unknown> = {host: cfg.host, port: cfg.port, mode: 'tcp'};
+          if (cfg.protocol === 'DoH') {
+            body = {mode: 'doh', dohUrl: cfg.dohUrl || cfg.rawContent};
+          } else if (cfg.protocol === 'DNS') {
+            body = {mode: 'dns', host: cfg.host, port: cfg.port || 53};
+          } else if (cfg.protocol === 'WireGuard') {
+            const firstDns = (cfg.wireguard?.dns || v2raySettings.vpnDns || '9.9.9.9')
+              .split(',')[0]
+              .trim();
+            const {host: fbHost, port: fbPort} = extractHostPortFromDns(firstDns);
+            body = {
+              mode: 'wireguard',
+              host: cfg.host,
+              port: cfg.port || 51820,
+              dnsFallbackHost: fbHost,
+              dnsFallbackPort: fbPort,
+            };
+          }
+
+          const res = await fetch('/api/ping', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(body),
+          });
+          const data = (await res.json()) as {
+            ok?: boolean;
+            latencyMs?: number | null;
+            usedDnsFallback?: boolean;
+          };
+          latencyMs = typeof data.latencyMs === 'number' ? data.latencyMs : null;
+          usedDnsFallback = Boolean(data.usedDnsFallback);
+          ok = Boolean(data.ok);
+        }
 
         setConfigs((prev) =>
           prev.map((item) =>
@@ -293,7 +325,7 @@ export default function App() {
               : item
           )
         );
-        return {ok: Boolean(data.ok), latencyMs, usedDnsFallback};
+        return {ok, latencyMs, usedDnsFallback};
       } catch {
         setConfigs((prev) =>
           prev.map((item) => (item.id === cfg.id ? {...item, latencyMs: null} : item))
@@ -307,7 +339,7 @@ export default function App() {
         });
       }
     },
-    [v2raySettings.vpnDns]
+    [v2raySettings]
   );
 
   const handlePingAll = useCallback(
@@ -335,13 +367,54 @@ export default function App() {
     [configs, selectedConfigId]
   );
 
-  // Live traffic counter while connected
+  // Subscribe to real Android VpnService events & traffic stats when running in APK
   useEffect(() => {
-    if (connection.status !== 'connected') return;
+    if (!isNativeAndroid()) return;
+    const applyNativeState = (ev: NativeVpnEvent) => {
+      setConnection((prev) => ({
+        status: ev.status,
+        configId: ev.configId,
+        connectedAt:
+          ev.status === 'connected' ? prev.connectedAt || Date.now() : null,
+        wgFallbackToDns: ev.wgFallbackToDns,
+        activeDnsUsed: ev.activeDnsUsed,
+        rxBytes: ev.rxBytes,
+        txBytes: ev.txBytes,
+        rxSpeedBps: ev.rxSpeedBps,
+        txSpeedBps: ev.txSpeedBps,
+      }));
+      if (ev.error) {
+        showToast(ev.error, true);
+      }
+    };
+
+    const initial = nativeGetVpnState();
+    if (initial) applyNativeState(initial);
+
+    window.__expickoNativeEvent = (eventJson: string) => {
+      try {
+        const parsed = JSON.parse(eventJson) as NativeVpnEvent;
+        applyNativeState(parsed);
+      } catch {}
+    };
+
+    const pollTimer = setInterval(() => {
+      const st = nativeGetVpnState();
+      if (st) applyNativeState(st);
+    }, 1000);
+
+    return () => {
+      clearInterval(pollTimer);
+      delete window.__expickoNativeEvent;
+    };
+  }, [showToast]);
+
+  // Browser preview traffic ticker (only used outside Android APK)
+  useEffect(() => {
+    if (isNativeAndroid() || connection.status !== 'connected') return;
     const timer = setInterval(() => {
       setConnection((prev) => {
         if (prev.status !== 'connected') return prev;
-        // If WireGuard fell back to DNS mode, traffic is lightweight DNS packets; otherwise normal tunnel throughput
         const rxInc = prev.wgFallbackToDns
           ? Math.floor(800 + Math.random() * 2400)
           : Math.floor(18000 + Math.random() * 145000);
@@ -362,6 +435,9 @@ export default function App() {
 
   const handleToggleConnect = useCallback(async () => {
     if (connection.status === 'connected' || connection.status === 'connecting') {
+      if (isNativeAndroid()) {
+        nativeStopVpn();
+      }
       setConnection({
         status: 'disconnected',
         configId: null,
@@ -383,6 +459,17 @@ export default function App() {
       return;
     }
 
+    if (isNativeAndroid()) {
+      setConnection((prev) => ({
+        ...prev,
+        status: 'connecting',
+        configId: selectedConfig.id,
+        wgFallbackToDns: false,
+      }));
+      nativeStartVpn(selectedConfig, v2raySettings);
+      return;
+    }
+
     setConnection((prev) => ({
       ...prev,
       status: 'connecting',
@@ -391,14 +478,11 @@ export default function App() {
     }));
 
     if (selectedConfig.protocol === 'WireGuard') {
-      // Check real tunnel endpoint vs WireGuard DNS fallback rule
       const result = await pingSingleConfig(selectedConfig);
       const wgDns =
         (selectedConfig.wireguard?.dns || v2raySettings.vpnDns || '9.9.9.9')
           .split(',')[0]
           .trim() || '9.9.9.9';
-
-      // Even if WireGuard server doesn't return download/handshake, connect seamlessly using its DNS!
       const fellBackToDns = !result.ok || result.usedDnsFallback;
 
       setConnection({
@@ -415,7 +499,6 @@ export default function App() {
       return;
     }
 
-    // V2ray / Json / DNS / DoH connection
     await pingSingleConfig(selectedConfig);
     const activeDns =
       selectedConfig.protocol === 'DNS'
@@ -441,13 +524,13 @@ export default function App() {
     selectedConfig,
     showToast,
     t.selectConfigFirst,
-    v2raySettings.vpnDns,
+    v2raySettings,
   ]);
 
   const handleSelectConfig = (cfg: VpnConfig) => {
     setSelectedConfigId(cfg.id);
     if (connection.status === 'connected' && connection.configId !== cfg.id) {
-      // Switching config reconnects cleanly
+      if (isNativeAndroid()) nativeStopVpn();
       setConnection({
         status: 'disconnected',
         configId: null,
@@ -467,6 +550,7 @@ export default function App() {
     setConfigs((prev) => prev.filter((c) => c.id !== id));
     if (selectedConfigId === id) setSelectedConfigId(null);
     if (connection.configId === id) {
+      if (isNativeAndroid()) nativeStopVpn();
       setConnection({
         status: 'disconnected',
         configId: null,
