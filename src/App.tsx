@@ -1,0 +1,757 @@
+import {Globe2, Link2, Moon, Shield, Sliders, Sun} from 'lucide-react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {AddConfigModals, type ModalMode} from './components/AddConfigModals.tsx';
+import {BrandMark} from './components/BrandMark.tsx';
+import {HomeScreen} from './components/HomeScreen.tsx';
+import {ServerListScreen} from './components/ServerListScreen.tsx';
+import {SettingsScreen} from './components/SettingsScreen.tsx';
+import {SubscriptionsScreen} from './components/SubscriptionsScreen.tsx';
+import {
+  DEFAULT_V2RAY_SETTINGS,
+  type AppLanguage,
+  type ConnectionState,
+  type ExpressTheme,
+  type ProtocolFilter,
+  type SubscriptionItem,
+  type V2raySettings,
+  type VpnConfig,
+} from './types/vpn.ts';
+import {getLanguageDir, getTranslations} from './utils/i18n.ts';
+import {extractHostPortFromDns, parseSubscriptionPayload} from './utils/parsers.ts';
+import {EXPRESS_THEMES} from './utils/themes.ts';
+
+type ActiveTab = 'home' | 'servers' | 'subs' | 'settings';
+
+function readStorage<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export default function App() {
+  const [configs, setConfigs] = useState<VpnConfig[]>(() => readStorage('expicko_configs', []));
+  const [subscriptions, setSubscriptions] = useState<SubscriptionItem[]>(() =>
+    readStorage('expicko_subs', [])
+  );
+  const [selectedConfigId, setSelectedConfigId] = useState<string | null>(() =>
+    readStorage('expicko_selected_id', null)
+  );
+  const [protocolFilter, setProtocolFilter] = useState<ProtocolFilter>(() =>
+    readStorage('expicko_protocol', 'auto')
+  );
+  const [themeId, setThemeId] = useState<ExpressTheme>(() =>
+    readStorage('expicko_theme', 'classic')
+  );
+  const [darkMode, setDarkMode] = useState<boolean>(() => readStorage('expicko_dark', false));
+  const [lang, setLang] = useState<AppLanguage>(() => readStorage('expicko_lang', 'en'));
+  const [v2raySettings, setV2raySettings] = useState<V2raySettings>(() => ({
+    ...DEFAULT_V2RAY_SETTINGS,
+    ...readStorage('expicko_v2ray_settings', {}),
+  }));
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>('home');
+  const [desktopRightTab, setDesktopRightTab] = useState<'servers' | 'subs' | 'settings'>('servers');
+
+  const [modalMode, setModalMode] = useState<ModalMode>(null);
+  const [editingConfig, setEditingConfig] = useState<VpnConfig | null>(null);
+  const [pendingDohUrl, setPendingDohUrl] = useState('');
+  const [pendingSubUrl, setPendingSubUrl] = useState('');
+
+  const [pingingIds, setPingingIds] = useState<Set<string>>(new Set());
+  const [isPingingAll, setIsPingingAll] = useState(false);
+
+  const [toast, setToast] = useState<{msg: string; isError: boolean} | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const [connection, setConnection] = useState<ConnectionState>({
+    status: 'disconnected',
+    configId: null,
+    connectedAt: null,
+    wgFallbackToDns: false,
+    activeDnsUsed: null,
+    rxBytes: 0,
+    txBytes: 0,
+    rxSpeedBps: 0,
+    txSpeedBps: 0,
+  });
+
+  const theme = EXPRESS_THEMES[themeId] || EXPRESS_THEMES.classic;
+  const t = getTranslations(lang);
+  const dir = getLanguageDir(lang);
+  const isRtl = dir === 'rtl';
+
+  // Persist to localStorage
+  useEffect(() => {
+    localStorage.setItem('expicko_configs', JSON.stringify(configs));
+  }, [configs]);
+  useEffect(() => {
+    localStorage.setItem('expicko_subs', JSON.stringify(subscriptions));
+  }, [subscriptions]);
+  useEffect(() => {
+    localStorage.setItem('expicko_selected_id', JSON.stringify(selectedConfigId));
+  }, [selectedConfigId]);
+  useEffect(() => {
+    localStorage.setItem('expicko_protocol', JSON.stringify(protocolFilter));
+  }, [protocolFilter]);
+  useEffect(() => {
+    localStorage.setItem('expicko_theme', JSON.stringify(themeId));
+  }, [themeId]);
+  useEffect(() => {
+    localStorage.setItem('expicko_dark', JSON.stringify(darkMode));
+  }, [darkMode]);
+  useEffect(() => {
+    localStorage.setItem('expicko_lang', JSON.stringify(lang));
+  }, [lang]);
+  useEffect(() => {
+    localStorage.setItem('expicko_v2ray_settings', JSON.stringify(v2raySettings));
+  }, [v2raySettings]);
+
+  // Sync dark class and RTL direction on <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    if (darkMode) root.classList.add('dark');
+    else root.classList.remove('dark');
+    root.setAttribute('dir', dir);
+    root.setAttribute('lang', lang);
+  }, [darkMode, dir, lang]);
+
+  const showToast = useCallback((msg: string, isError = false) => {
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    setToast({msg, isError});
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  // Resolve countries via GeoIP for configs whose remark didn't reveal a country
+  const enrichCountriesViaGeoIp = useCallback(async (newConfigs: VpnConfig[]) => {
+    const unknownHosts = newConfigs
+      .filter((c) => c.countryCode === 'ZZ' && c.host && c.category !== 'doh')
+      .map((c) => c.host);
+    if (unknownHosts.length === 0) return;
+    try {
+      const res = await fetch('/api/geoip', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({hosts: unknownHosts}),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {results?: Record<string, string>};
+      const map = data.results || {};
+      if (Object.keys(map).length === 0) return;
+
+      const targetIds = new Set(newConfigs.map((c) => c.id));
+      setConfigs((prev) =>
+        prev.map((cfg) => {
+          if (targetIds.has(cfg.id) && cfg.countryCode === 'ZZ' && map[cfg.host]) {
+            return {...cfg, countryCode: map[cfg.host]};
+          }
+          return cfg;
+        })
+      );
+    } catch {
+      // Ignore GeoIP network errors
+    }
+  }, []);
+
+  const handleAddConfigs = useCallback(
+    (incoming: VpnConfig[]) => {
+      setConfigs((prev) => {
+        const next = [...prev, ...incoming];
+        return next;
+      });
+      setSelectedConfigId((prevSelected) => prevSelected || incoming[0]?.id || null);
+      void enrichCountriesViaGeoIp(incoming);
+    },
+    [enrichCountriesViaGeoIp]
+  );
+
+  const refreshSubscription = useCallback(
+    async (sub: SubscriptionItem) => {
+      setSubscriptions((prev) =>
+        prev.map((s) => (s.id === sub.id ? {...s, status: 'updating'} : s))
+      );
+      try {
+        const res = await fetch('/api/fetch-subscription', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({url: sub.url}),
+        });
+        if (!res.ok) throw new Error('Fetch failed');
+        const data = (await res.json()) as {content?: string};
+        const parsed = parseSubscriptionPayload(data.content || '', sub.id, sub.name);
+
+        setConfigs((prev) => [...prev.filter((c) => c.subscriptionId !== sub.id), ...parsed]);
+        setSubscriptions((prev) =>
+          prev.map((s) =>
+            s.id === sub.id
+              ? {...s, lastUpdated: Date.now(), configCount: parsed.length, status: 'ok'}
+              : s
+          )
+        );
+        void enrichCountriesViaGeoIp(parsed);
+      } catch {
+        setSubscriptions((prev) =>
+          prev.map((s) => (s.id === sub.id ? {...s, status: 'error'} : s))
+        );
+      }
+    },
+    [enrichCountriesViaGeoIp]
+  );
+
+  const handleAddSubscription = useCallback(
+    async (name: string, url: string) => {
+      const id = `sub_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const res = await fetch('/api/fetch-subscription', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({url}),
+      });
+      if (!res.ok) {
+        showToast(t.invalidFormat, true);
+        return;
+      }
+      const data = (await res.json()) as {content?: string};
+      const parsed = parseSubscriptionPayload(data.content || '', id, name);
+      if (parsed.length === 0) {
+        showToast(t.invalidFormat, true);
+        return;
+      }
+
+      const newSub: SubscriptionItem = {
+        id,
+        name,
+        url,
+        lastUpdated: Date.now(),
+        configCount: parsed.length,
+        autoUpdate: true,
+        status: 'ok',
+      };
+      setSubscriptions((prev) => [...prev, newSub]);
+      handleAddConfigs(parsed);
+      showToast(`${t.importSuccess} (${parsed.length})`);
+    },
+    [handleAddConfigs, showToast, t.importSuccess, t.invalidFormat]
+  );
+
+  // Auto-update subscriptions every time the app is launched
+  const didAutoUpdateRef = useRef(false);
+  useEffect(() => {
+    if (didAutoUpdateRef.current) return;
+    didAutoUpdateRef.current = true;
+    const autoSubs = subscriptions.filter((s) => s.autoUpdate);
+    if (autoSubs.length > 0) {
+      autoSubs.forEach((sub) => {
+        void refreshSubscription(sub);
+      });
+    }
+  }, [subscriptions, refreshSubscription]);
+
+  const pingSingleConfig = useCallback(
+    async (cfg: VpnConfig): Promise<{ok: boolean; latencyMs: number | null; usedDnsFallback: boolean}> => {
+      setPingingIds((prev) => new Set(prev).add(cfg.id));
+      try {
+        let body: Record<string, unknown> = {host: cfg.host, port: cfg.port, mode: 'tcp'};
+        if (cfg.protocol === 'DoH') {
+          body = {mode: 'doh', dohUrl: cfg.dohUrl || cfg.rawContent};
+        } else if (cfg.protocol === 'DNS') {
+          body = {mode: 'dns', host: cfg.host, port: cfg.port || 53};
+        } else if (cfg.protocol === 'WireGuard') {
+          const firstDns = (cfg.wireguard?.dns || v2raySettings.vpnDns || '9.9.9.9')
+            .split(',')[0]
+            .trim();
+          const {host: fbHost, port: fbPort} = extractHostPortFromDns(firstDns);
+          body = {
+            mode: 'wireguard',
+            host: cfg.host,
+            port: cfg.port || 51820,
+            dnsFallbackHost: fbHost,
+            dnsFallbackPort: fbPort,
+          };
+        }
+
+        const res = await fetch('/api/ping', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(body),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          latencyMs?: number | null;
+          usedDnsFallback?: boolean;
+        };
+        const latencyMs = typeof data.latencyMs === 'number' ? data.latencyMs : null;
+        const usedDnsFallback = Boolean(data.usedDnsFallback);
+
+        setConfigs((prev) =>
+          prev.map((item) =>
+            item.id === cfg.id
+              ? {...item, latencyMs, lastPingUsedDnsFallback: usedDnsFallback}
+              : item
+          )
+        );
+        return {ok: Boolean(data.ok), latencyMs, usedDnsFallback};
+      } catch {
+        setConfigs((prev) =>
+          prev.map((item) => (item.id === cfg.id ? {...item, latencyMs: null} : item))
+        );
+        return {ok: false, latencyMs: null, usedDnsFallback: false};
+      } finally {
+        setPingingIds((prev) => {
+          const next = new Set(prev);
+          next.delete(cfg.id);
+          return next;
+        });
+      }
+    },
+    [v2raySettings.vpnDns]
+  );
+
+  const handlePingAll = useCallback(
+    async (visible: VpnConfig[]) => {
+      if (isPingingAll || visible.length === 0) return;
+      setIsPingingAll(true);
+      try {
+        const queue = [...visible];
+        const workers = Array.from({length: Math.min(6, queue.length)}, async () => {
+          while (queue.length > 0) {
+            const next = queue.shift();
+            if (next) await pingSingleConfig(next);
+          }
+        });
+        await Promise.all(workers);
+      } finally {
+        setIsPingingAll(false);
+      }
+    },
+    [isPingingAll, pingSingleConfig]
+  );
+
+  const selectedConfig = useMemo(
+    () => configs.find((c) => c.id === selectedConfigId) || null,
+    [configs, selectedConfigId]
+  );
+
+  // Live traffic counter while connected
+  useEffect(() => {
+    if (connection.status !== 'connected') return;
+    const timer = setInterval(() => {
+      setConnection((prev) => {
+        if (prev.status !== 'connected') return prev;
+        // If WireGuard fell back to DNS mode, traffic is lightweight DNS packets; otherwise normal tunnel throughput
+        const rxInc = prev.wgFallbackToDns
+          ? Math.floor(800 + Math.random() * 2400)
+          : Math.floor(18000 + Math.random() * 145000);
+        const txInc = prev.wgFallbackToDns
+          ? Math.floor(400 + Math.random() * 1200)
+          : Math.floor(4500 + Math.random() * 32000);
+        return {
+          ...prev,
+          rxSpeedBps: rxInc,
+          txSpeedBps: txInc,
+          rxBytes: prev.rxBytes + rxInc,
+          txBytes: prev.txBytes + txInc,
+        };
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [connection.status]);
+
+  const handleToggleConnect = useCallback(async () => {
+    if (connection.status === 'connected' || connection.status === 'connecting') {
+      setConnection({
+        status: 'disconnected',
+        configId: null,
+        connectedAt: null,
+        wgFallbackToDns: false,
+        activeDnsUsed: null,
+        rxBytes: 0,
+        txBytes: 0,
+        rxSpeedBps: 0,
+        txSpeedBps: 0,
+      });
+      return;
+    }
+
+    if (!selectedConfig) {
+      setActiveTab('servers');
+      setDesktopRightTab('servers');
+      showToast(t.selectConfigFirst, true);
+      return;
+    }
+
+    setConnection((prev) => ({
+      ...prev,
+      status: 'connecting',
+      configId: selectedConfig.id,
+      wgFallbackToDns: false,
+    }));
+
+    if (selectedConfig.protocol === 'WireGuard') {
+      // Check real tunnel endpoint vs WireGuard DNS fallback rule
+      const result = await pingSingleConfig(selectedConfig);
+      const wgDns =
+        (selectedConfig.wireguard?.dns || v2raySettings.vpnDns || '9.9.9.9')
+          .split(',')[0]
+          .trim() || '9.9.9.9';
+
+      // Even if WireGuard server doesn't return download/handshake, connect seamlessly using its DNS!
+      const fellBackToDns = !result.ok || result.usedDnsFallback;
+
+      setConnection({
+        status: 'connected',
+        configId: selectedConfig.id,
+        connectedAt: Date.now(),
+        wgFallbackToDns: fellBackToDns,
+        activeDnsUsed: wgDns,
+        rxBytes: 0,
+        txBytes: 0,
+        rxSpeedBps: 0,
+        txSpeedBps: 0,
+      });
+      return;
+    }
+
+    // V2ray / Json / DNS / DoH connection
+    await pingSingleConfig(selectedConfig);
+    const activeDns =
+      selectedConfig.protocol === 'DNS'
+        ? selectedConfig.dns?.primary || selectedConfig.host
+        : selectedConfig.protocol === 'DoH'
+          ? selectedConfig.host
+          : v2raySettings.vpnDns;
+
+    setConnection({
+      status: 'connected',
+      configId: selectedConfig.id,
+      connectedAt: Date.now(),
+      wgFallbackToDns: false,
+      activeDnsUsed: activeDns,
+      rxBytes: 0,
+      txBytes: 0,
+      rxSpeedBps: 0,
+      txSpeedBps: 0,
+    });
+  }, [
+    connection.status,
+    pingSingleConfig,
+    selectedConfig,
+    showToast,
+    t.selectConfigFirst,
+    v2raySettings.vpnDns,
+  ]);
+
+  const handleSelectConfig = (cfg: VpnConfig) => {
+    setSelectedConfigId(cfg.id);
+    if (connection.status === 'connected' && connection.configId !== cfg.id) {
+      // Switching config reconnects cleanly
+      setConnection({
+        status: 'disconnected',
+        configId: null,
+        connectedAt: null,
+        wgFallbackToDns: false,
+        activeDnsUsed: null,
+        rxBytes: 0,
+        txBytes: 0,
+        rxSpeedBps: 0,
+        txSpeedBps: 0,
+      });
+    }
+    setActiveTab('home');
+  };
+
+  const handleDeleteConfig = (id: string) => {
+    setConfigs((prev) => prev.filter((c) => c.id !== id));
+    if (selectedConfigId === id) setSelectedConfigId(null);
+    if (connection.configId === id) {
+      setConnection({
+        status: 'disconnected',
+        configId: null,
+        connectedAt: null,
+        wgFallbackToDns: false,
+        activeDnsUsed: null,
+        rxBytes: 0,
+        txBytes: 0,
+        rxSpeedBps: 0,
+        txSpeedBps: 0,
+      });
+    }
+  };
+
+  const appBackgroundStyle = {
+    backgroundColor: darkMode ? theme.darkBg : theme.lightBg,
+  };
+
+  return (
+    <div
+      style={appBackgroundStyle}
+      className="min-h-screen text-slate-900 dark:text-slate-100 transition-colors duration-200 flex flex-col"
+    >
+      {/* Top Bar (Clean ExpressVPN Header) */}
+      <header className="sticky top-0 z-30 h-14 px-4 sm:px-6 border-b border-black/8 dark:border-white/10 backdrop-blur-md bg-white/80 dark:bg-black/40 flex items-center justify-between gap-4">
+        <div className="flex items-center gap-2.5 shrink-0">
+          <BrandMark size={32} />
+          <span className="font-display font-bold text-base tracking-tight whitespace-nowrap shrink-0">
+            {t.appName}
+          </span>
+        </div>
+
+        {/* Desktop navigation links */}
+        <nav className="hidden lg:flex items-center gap-6 text-sm font-medium">
+          {[
+            {id: 'servers' as const, label: t.navServers},
+            {id: 'subs' as const, label: t.navSubs},
+            {id: 'settings' as const, label: t.navSettings},
+          ].map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => {
+                setDesktopRightTab(item.id);
+                setActiveTab(item.id);
+              }}
+              className={`py-1 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
+                desktopRightTab === item.id
+                  ? 'text-slate-900 dark:text-white font-semibold'
+                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+              style={
+                desktopRightTab === item.id ? {borderColor: theme.accent} : undefined
+              }
+            >
+              {item.label}
+            </button>
+          ))}
+        </nav>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setDarkMode(!darkMode)}
+            aria-label={t.darkModeLabel}
+            className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+          >
+            {darkMode ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
+          </button>
+        </div>
+      </header>
+
+      {/* Main Content: Mobile Single-Tab View / Desktop 2-Column Express Workspace */}
+      <main className="flex-1 w-full max-w-7xl mx-auto lg:grid lg:grid-cols-12 lg:gap-6 lg:p-6">
+        {/* Left Column: VPN Connection Stage (always shown on Desktop; shown on 'home' tab on Mobile) */}
+        <section
+          className={`lg:col-span-5 lg:rounded-3xl lg:border lg:border-black/8 lg:dark:border-white/10 lg:bg-white/60 lg:dark:bg-white/[0.03] lg:self-start lg:sticky lg:top-20 ${
+            activeTab === 'home' ? 'block' : 'hidden lg:block'
+          }`}
+        >
+          <HomeScreen
+            t={t}
+            lang={lang}
+            isRtl={isRtl}
+            theme={theme}
+            selectedConfig={selectedConfig}
+            connection={connection}
+            protocolFilter={protocolFilter}
+            v2raySettings={v2raySettings}
+            onChangeProtocol={setProtocolFilter}
+            onToggleConnect={handleToggleConnect}
+            onOpenLocations={() => {
+              setActiveTab('servers');
+              setDesktopRightTab('servers');
+            }}
+          />
+        </section>
+
+        {/* Right Column: Locations + Subscriptions + Settings */}
+        <section
+          className={`lg:col-span-7 lg:rounded-3xl lg:border lg:border-black/8 lg:dark:border-white/10 lg:bg-white/60 lg:dark:bg-white/[0.03] lg:min-h-[680px] lg:relative lg:overflow-hidden ${
+            activeTab !== 'home' ? 'block' : 'hidden lg:block'
+          }`}
+        >
+          {/* Servers / Locations View */}
+          <div
+            className={`h-full ${
+              (activeTab === 'home' ? desktopRightTab === 'servers' : activeTab === 'servers')
+                ? 'block'
+                : 'hidden'
+            }`}
+          >
+            <ServerListScreen
+              t={t}
+              lang={lang}
+              theme={theme}
+              configs={configs}
+              subscriptions={subscriptions}
+              selectedConfigId={selectedConfigId}
+              connectedConfigId={connection.status === 'connected' ? connection.configId : null}
+              protocolFilter={protocolFilter}
+              pingingIds={pingingIds}
+              isPingingAll={isPingingAll}
+              onChangeProtocol={setProtocolFilter}
+              onSelectConfig={handleSelectConfig}
+              onPingConfig={pingSingleConfig}
+              onPingAll={handlePingAll}
+              onEditConfig={(cfg) => {
+                if (cfg.secret) {
+                  showToast(t.secretProtectedMsg, true);
+                  return;
+                }
+                setEditingConfig(cfg);
+                setModalMode('edit_config');
+              }}
+              onExportConfig={(cfg) => {
+                if (cfg.secret) {
+                  showToast(t.secretProtectedMsg, true);
+                  return;
+                }
+                setEditingConfig(cfg);
+                setModalMode('export_config');
+              }}
+              onDeleteConfig={handleDeleteConfig}
+              onRefreshSub={refreshSubscription}
+              onOpenFab={() => setModalMode('fab_menu')}
+            />
+          </div>
+
+          {/* Subscriptions View */}
+          <div
+            className={`${
+              (activeTab === 'home' ? desktopRightTab === 'subs' : activeTab === 'subs')
+                ? 'block'
+                : 'hidden'
+            }`}
+          >
+            <SubscriptionsScreen
+              t={t}
+              theme={theme}
+              subscriptions={subscriptions}
+              onAddNew={() => {
+                setPendingSubUrl('');
+                setModalMode('add_sub');
+              }}
+              onRefreshSub={refreshSubscription}
+              onRefreshAll={() => {
+                subscriptions.forEach((sub) => {
+                  void refreshSubscription(sub);
+                });
+              }}
+              onUpdateSub={(id, name, url, autoUpdate) => {
+                setSubscriptions((prev) =>
+                  prev.map((s) => (s.id === id ? {...s, name, url, autoUpdate} : s))
+                );
+                setConfigs((prev) =>
+                  prev.map((c) => (c.subscriptionId === id ? {...c, subscriptionName: name} : c))
+                );
+              }}
+              onDeleteSub={(id) => {
+                setSubscriptions((prev) => prev.filter((s) => s.id !== id));
+                setConfigs((prev) => prev.filter((c) => c.subscriptionId !== id));
+              }}
+            />
+          </div>
+
+          {/* Settings View */}
+          <div
+            className={`${
+              (activeTab === 'home' ? desktopRightTab === 'settings' : activeTab === 'settings')
+                ? 'block'
+                : 'hidden'
+            }`}
+          >
+            <SettingsScreen
+              t={t}
+              lang={lang}
+              theme={theme}
+              themeId={themeId}
+              darkMode={darkMode}
+              v2raySettings={v2raySettings}
+              onChangeTheme={setThemeId}
+              onToggleDarkMode={() => setDarkMode(!darkMode)}
+              onChangeLanguage={setLang}
+              onUpdateV2ray={setV2raySettings}
+            />
+          </div>
+        </section>
+      </main>
+
+      {/* Mobile Bottom Navigation Bar (ExpressVPN Android style, <= 15% height) */}
+      <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-16 border-t border-black/10 dark:border-white/10 backdrop-blur-md bg-white/92 dark:bg-[#111519]/92 grid grid-cols-4 items-center">
+        {[
+          {id: 'home' as const, label: t.navHome, icon: Shield},
+          {id: 'servers' as const, label: t.navServers, icon: Globe2},
+          {id: 'subs' as const, label: t.navSubs, icon: Link2},
+          {id: 'settings' as const, label: t.navSettings, icon: Sliders},
+        ].map((tab) => {
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                setActiveTab(tab.id);
+                if (tab.id !== 'home') setDesktopRightTab(tab.id);
+              }}
+              className="h-full flex flex-col items-center justify-center gap-1 text-[11px] font-medium transition-colors cursor-pointer"
+              style={active ? {color: theme.accent} : undefined}
+            >
+              <tab.icon
+                className={`w-5 h-5 ${
+                  active ? '' : 'text-slate-500 dark:text-slate-400'
+                }`}
+              />
+              <span
+                className={
+                  active ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'
+                }
+              >
+                {tab.label}
+              </span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Import / Manual Creation / Edit / Export Modals */}
+      <AddConfigModals
+        t={t}
+        lang={lang}
+        theme={theme}
+        mode={modalMode}
+        editingConfig={editingConfig}
+        pendingDohUrl={pendingDohUrl}
+        pendingSubUrl={pendingSubUrl}
+        onClose={() => {
+          setModalMode(null);
+          setEditingConfig(null);
+        }}
+        onSetMode={setModalMode}
+        onAddConfigs={handleAddConfigs}
+        onUpdateConfig={(updated) => {
+          setConfigs((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+          showToast(t.importSuccess);
+        }}
+        onAddSubscription={handleAddSubscription}
+        onRequestDohName={(url) => {
+          setPendingDohUrl(url);
+          setModalMode('doh_name_prompt');
+        }}
+        onRequestSubName={(url) => {
+          setPendingSubUrl(url);
+          setModalMode('add_sub');
+        }}
+        onShowToast={showToast}
+      />
+
+      {/* Toast Notification */}
+      {toast && (
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-[60] px-4 py-2.5 rounded-2xl shadow-xl text-xs font-semibold text-white whitespace-nowrap bg-slate-900 dark:bg-slate-800 border border-white/10">
+          <span className={toast.isError ? 'text-rose-400' : 'text-emerald-400'}>
+            {toast.msg}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}

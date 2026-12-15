@@ -1,0 +1,6 @@
+{
+  "name": "ExPickoVPN",
+  "description": "ExPickoVPN multi-protocol VPN client featuring V2rayNG core, WireGuard with DNS fallback, DNS Changer, DoH, subscription auto-sync, and ExpressVPN-inspired themes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
