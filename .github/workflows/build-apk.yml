@@ -23,13 +23,17 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "20"
-          cache: "npm"
 
-      - name: Install npm dependencies
-        run: npm ci
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies (bun.lock)
+        run: bun install --frozen-lockfile
 
       - name: Build React Web UI (Vite)
-        run: npm run build
+        run: bun run build
 
       - name: Copy Web UI into Android assets/www
         run: |
