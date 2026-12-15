@@ -89,7 +89,13 @@ class ExPickoVpnService : VpnService() {
         val payload = try {
             JSONObject(payloadRaw)
         } catch (_: Exception) {
-            VpnStateHolder.update(VpnSnapshot(status = "disconnected", error = "Invalid payload"))
+            VpnStateHolder.update(
+                VpnSnapshot(
+                    status = "disconnected",
+                    error = "Invalid payload",
+                    errorTimestamp = System.currentTimeMillis()
+                )
+            )
             stopSelf()
             return
         }
@@ -127,8 +133,12 @@ class ExPickoVpnService : VpnService() {
                     val endpoints = mutableListOf<Pair<String, Int>>()
                     val primary = dnsObj?.optString("primary").orEmpty()
                     val secondary = dnsObj?.optString("secondary").orEmpty()
+                    val primaryV6 = dnsObj?.optString("primaryIpv6").orEmpty()
+                    val secondaryV6 = dnsObj?.optString("secondaryIpv6").orEmpty()
                     if (primary.isNotBlank()) endpoints.add(NetworkProbe.parseHostPort(primary, "9.9.9.9", 53))
                     if (secondary.isNotBlank()) endpoints.add(NetworkProbe.parseHostPort(secondary, "149.112.112.112", 53))
+                    if (primaryV6.isNotBlank()) endpoints.add(NetworkProbe.parseHostPort(primaryV6, "2620:fe::fe", 53))
+                    if (secondaryV6.isNotBlank()) endpoints.add(NetworkProbe.parseHostPort(secondaryV6, "2620:fe::9", 53))
                     if (endpoints.isEmpty()) endpoints.add(Pair("9.9.9.9", 53))
                     startDnsOrDohTunnel(configId, name, "DNS", null, endpoints, wgFallback = false)
                 }
@@ -146,7 +156,8 @@ class ExPickoVpnService : VpnService() {
                 VpnSnapshot(
                     status = "disconnected",
                     configId = null,
-                    error = e.message ?: "Connection failed"
+                    error = e.message ?: "Connection failed",
+                    errorTimestamp = System.currentTimeMillis()
                 )
             )
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -170,7 +181,7 @@ class ExPickoVpnService : VpnService() {
         val ifaceRaw = settings.optString("vpnInterfaceAddress", "10.10.14.x")
         val tunIp = ifaceRaw.replace("x", "1").substringBefore("/").ifBlank { "10.10.14.1" }
 
-        Libv2ray.initCoreEnv(filesDir.absolutePath, "")
+        NetworkProbe.ensureXrayInit(this)
         val controller = Libv2ray.newCoreController(object : CoreCallbackHandler {
             override fun startup(): Long = 0L
             override fun shutdown(): Long = 0L

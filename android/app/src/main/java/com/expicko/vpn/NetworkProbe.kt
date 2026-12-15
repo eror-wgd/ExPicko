@@ -1,5 +1,6 @@
 package com.expicko.vpn
 
+import android.content.Context
 import libv2ray.Libv2ray
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -15,12 +16,27 @@ import java.net.Socket
 import java.util.concurrent.TimeUnit
 
 object NetworkProbe {
+    @Volatile
+    private var xrayInited = false
+
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .build()
 
-    fun ping(payloadJson: String): String {
+    fun ensureXrayInit(context: Context) {
+        if (xrayInited) return
+        synchronized(this) {
+            if (xrayInited) return
+            try {
+                Libv2ray.initCoreEnv(context.applicationContext.filesDir.absolutePath, "")
+                xrayInited = true
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun ping(context: Context, payloadJson: String): String {
         val out = JSONObject()
         try {
             val req = JSONObject(payloadJson)
@@ -60,6 +76,7 @@ object NetworkProbe {
                     }
                 }
                 category == "v2ray" || category == "json" -> {
+                    ensureXrayInit(context)
                     val xrayJson = req.optString("xrayJson")
                     val delay = if (xrayJson.isNotBlank()) {
                         try {

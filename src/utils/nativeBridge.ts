@@ -11,6 +11,7 @@ export interface NativeVpnEvent {
   rxSpeedBps: number;
   txSpeedBps: number;
   error?: string;
+  errorTimestamp?: number;
 }
 
 interface ExPickoNativeBridge {
@@ -18,16 +19,61 @@ interface ExPickoNativeBridge {
   startVpn(payloadJson: string): void;
   stopVpn(): void;
   getVpnState(): string;
-  ping(payloadJson: string): string;
-  fetchSubscription(url: string): string;
-  geoip(hostsJson: string): string;
+  readClipboard(): string;
+  writeClipboard(text: string): boolean;
+  exportFile(fileName: string, content: string): void;
+  pingAsync(reqId: string, payloadJson: string): void;
+  fetchSubscriptionAsync(reqId: string, url: string): void;
+  geoipAsync(reqId: string, hostsJson: string): void;
 }
 
 declare global {
   interface Window {
     ExPickoNative?: ExPickoNativeBridge;
     __expickoNativeEvent?: (eventJson: string) => void;
+    __expickoNativeCallback?: (reqId: string, resultJson: string) => void;
   }
+}
+
+const pendingNativeRequests = new Map<string, (resultJson: string) => void>();
+
+function ensureCallbackDispatcher() {
+  if (typeof window !== 'undefined' && !window.__expickoNativeCallback) {
+    window.__expickoNativeCallback = (reqId: string, resultJson: string) => {
+      const resolver = pendingNativeRequests.get(reqId);
+      if (resolver) {
+        pendingNativeRequests.delete(reqId);
+        resolver(resultJson);
+      }
+    };
+  }
+}
+
+function invokeNativeAsync(
+  invoker: (reqId: string) => void,
+  timeoutMs = 15000
+): Promise<string> {
+  ensureCallbackDispatcher();
+  return new Promise((resolve) => {
+    const reqId = `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const timer = window.setTimeout(() => {
+      pendingNativeRequests.delete(reqId);
+      resolve('{}');
+    }, timeoutMs);
+
+    pendingNativeRequests.set(reqId, (json) => {
+      window.clearTimeout(timer);
+      resolve(json);
+    });
+
+    try {
+      invoker(reqId);
+    } catch {
+      window.clearTimeout(timer);
+      pendingNativeRequests.delete(reqId);
+      resolve('{}');
+    }
+  });
 }
 
 export function isNativeAndroid(): boolean {
@@ -36,6 +82,28 @@ export function isNativeAndroid(): boolean {
   } catch {
     return false;
   }
+}
+
+export function nativeReadClipboard(): string {
+  try {
+    return window.ExPickoNative?.readClipboard() || '';
+  } catch {
+    return '';
+  }
+}
+
+export function nativeWriteClipboard(text: string): boolean {
+  try {
+    return Boolean(window.ExPickoNative?.writeClipboard(text));
+  } catch {
+    return false;
+  }
+}
+
+export function nativeExportFile(fileName: string, content: string): void {
+  try {
+    window.ExPickoNative?.exportFile(fileName, content);
+  } catch {}
 }
 
 export function nativeStartVpn(cfg: VpnConfig, settings: V2raySettings): void {
@@ -95,7 +163,10 @@ export async function nativePing(
       wgDns: cfg.wireguard?.dns || settings.vpnDns || '9.9.9.9',
       xrayJson,
     };
-    const resRaw = window.ExPickoNative.ping(JSON.stringify(payload));
+    const resRaw = await invokeNativeAsync(
+      (reqId) => window.ExPickoNative!.pingAsync(reqId, JSON.stringify(payload)),
+      12000
+    );
     const parsed = JSON.parse(resRaw) as {
       ok?: boolean;
       latencyMs?: number | null;
@@ -111,20 +182,28 @@ export async function nativePing(
   }
 }
 
-export function nativeFetchSubscription(url: string): {ok: boolean; content?: string} {
+export async function nativeFetchSubscription(
+  url: string
+): Promise<{ok: boolean; content?: string}> {
+  if (!window.ExPickoNative) return {ok: false};
   try {
-    const raw = window.ExPickoNative?.fetchSubscription(url);
-    if (!raw) return {ok: false};
+    const raw = await invokeNativeAsync(
+      (reqId) => window.ExPickoNative!.fetchSubscriptionAsync(reqId, url),
+      15000
+    );
     return JSON.parse(raw) as {ok: boolean; content?: string};
   } catch {
     return {ok: false};
   }
 }
 
-export function nativeGeoip(hosts: string[]): Record<string, string> {
+export async function nativeGeoip(hosts: string[]): Promise<Record<string, string>> {
+  if (!window.ExPickoNative || hosts.length === 0) return {};
   try {
-    const raw = window.ExPickoNative?.geoip(JSON.stringify(hosts));
-    if (!raw) return {};
+    const raw = await invokeNativeAsync(
+      (reqId) => window.ExPickoNative!.geoipAsync(reqId, JSON.stringify(hosts)),
+      15000
+    );
     return JSON.parse(raw) as Record<string, string>;
   } catch {
     return {};

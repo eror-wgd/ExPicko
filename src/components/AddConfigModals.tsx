@@ -19,6 +19,12 @@ import {COUNTRY_CATALOG} from '../utils/countries.ts';
 import {deriveWireGuardPublicKey, generateWireGuardKeypair} from '../utils/cryptoWireguard.ts';
 import type {TranslationDict} from '../utils/i18n.ts';
 import {
+  isNativeAndroid,
+  nativeExportFile,
+  nativeReadClipboard,
+  nativeWriteClipboard,
+} from '../utils/nativeBridge.ts';
+import {
   autoParseClipboardOrFile,
   normalizeDnsEndpoint,
   parseJsonConfigText,
@@ -201,6 +207,11 @@ export function AddConfigModals({
 
   const copyText = async (text: string, fieldId: string) => {
     try {
+      if (isNativeAndroid() && nativeWriteClipboard(text)) {
+        setCopiedField(fieldId);
+        setTimeout(() => setCopiedField(null), 1500);
+        return;
+      }
       await navigator.clipboard.writeText(text);
       setCopiedField(fieldId);
       setTimeout(() => setCopiedField(null), 1500);
@@ -234,6 +245,13 @@ export function AddConfigModals({
   };
 
   const handleClipboardImport = async () => {
+    if (isNativeAndroid()) {
+      const nativeText = nativeReadClipboard();
+      if (nativeText && nativeText.trim()) {
+        processImportedText(nativeText);
+        return;
+      }
+    }
     try {
       if (navigator.clipboard && navigator.clipboard.readText) {
         const text = await navigator.clipboard.readText();
@@ -482,11 +500,16 @@ export function AddConfigModals({
         : cfg.protocol === 'Json'
           ? 'json'
           : 'txt';
+    const fileName = `${cfg.name || 'config'}.${ext}`;
+    if (isNativeAndroid()) {
+      nativeExportFile(fileName, cfg.rawContent);
+      return;
+    }
     const blob = new Blob([cfg.rawContent], {type: 'text/plain;charset=utf-8'});
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${cfg.name || 'config'}.${ext}`;
+    a.download = fileName;
     a.click();
     URL.revokeObjectURL(url);
   };

@@ -145,7 +145,7 @@ export default function App() {
     try {
       let map: Record<string, string> = {};
       if (isNativeAndroid()) {
-        map = nativeGeoip(unknownHosts);
+        map = await nativeGeoip(unknownHosts);
       } else {
         const res = await fetch('/api/geoip', {
           method: 'POST',
@@ -186,7 +186,7 @@ export default function App() {
 
   const fetchSubRaw = useCallback(async (url: string): Promise<string | null> => {
     if (isNativeAndroid()) {
-      const res = nativeFetchSubscription(url);
+      const res = await nativeFetchSubscription(url);
       return res.ok ? res.content || '' : null;
     }
     const res = await fetch('/api/fetch-subscription', {
@@ -367,6 +367,8 @@ export default function App() {
     [configs, selectedConfigId]
   );
 
+  const lastErrorTsRef = useRef<number>(0);
+
   // Subscribe to real Android VpnService events & traffic stats when running in APK
   useEffect(() => {
     if (!isNativeAndroid()) return;
@@ -383,7 +385,8 @@ export default function App() {
         rxSpeedBps: ev.rxSpeedBps,
         txSpeedBps: ev.txSpeedBps,
       }));
-      if (ev.error) {
+      if (ev.error && (ev.errorTimestamp || 0) > lastErrorTsRef.current) {
+        lastErrorTsRef.current = ev.errorTimestamp || Date.now();
         showToast(ev.error, true);
       }
     };

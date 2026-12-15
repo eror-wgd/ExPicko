@@ -23,17 +23,38 @@ class NativeBridge(private val activity: MainActivity) {
     }
 
     @JavascriptInterface
-    fun ping(payloadJson: String): String {
-        return NetworkProbe.ping(payloadJson)
+    fun readClipboard(): String {
+        return activity.readSystemClipboard()
     }
 
     @JavascriptInterface
-    fun fetchSubscription(url: String): String {
-        return NetworkProbe.fetchSubscription(url)
+    fun writeClipboard(text: String): Boolean {
+        return activity.writeSystemClipboard(text)
     }
 
     @JavascriptInterface
-    fun geoip(hostsJson: String): String {
-        return NetworkProbe.geoip(hostsJson)
+    fun exportFile(fileName: String, content: String) {
+        activity.requestExportFile(fileName, content)
+    }
+
+    @JavascriptInterface
+    fun pingAsync(reqId: String, payloadJson: String) {
+        activity.runAsyncBridgeTask(reqId) {
+            NetworkProbe.ping(activity.applicationContext, payloadJson)
+        }
+    }
+
+    @JavascriptInterface
+    fun fetchSubscriptionAsync(reqId: String, url: String) {
+        activity.runAsyncBridgeTask(reqId) {
+            NetworkProbe.fetchSubscription(url)
+        }
+    }
+
+    @JavascriptInterface
+    fun geoipAsync(reqId: String, hostsJson: String) {
+        activity.runAsyncBridgeTask(reqId) {
+            NetworkProbe.geoip(hostsJson)
+        }
     }
 }

@@ -1,4 +1,4 @@
-import {ArrowDown, ArrowUp, ChevronRight, Power, ShieldCheck, ShieldOff, SlidersHorizontal} from 'lucide-react';
+import {ArrowDown, ArrowUp, Lock, MapPin, Power, SlidersHorizontal, Unlock} from 'lucide-react';
 import {useEffect, useState} from 'react';
 import type {ConnectionState, ProtocolFilter, V2raySettings, VpnConfig} from '../types/vpn.ts';
 import {getCountryInfo} from '../utils/countries.ts';
@@ -43,7 +43,6 @@ function formatDuration(ms: number): string {
 export function HomeScreen({
   t,
   lang,
-  isRtl,
   theme,
   selectedConfig,
   connection,
@@ -87,12 +86,6 @@ export function HomeScreen({
         : country.en
     : '';
 
-  const powerRingColor = isConnected
-    ? theme.connected
-    : isConnecting
-      ? '#D97706'
-      : theme.accent;
-
   const activeCoreLabel = (() => {
     if (!selectedConfig) return 'V2rayNG Core';
     if (selectedConfig.protocol === 'WireGuard') {
@@ -103,18 +96,75 @@ export function HomeScreen({
     return v2raySettings.useHevTun ? 'Xray-core + Hev TUN' : 'Xray-core';
   })();
 
+  // ExpressVPN 12.72.1 concentric arch palette
+  const archGradient = isConnected
+    ? 'radial-gradient(circle at 50% 88%, #BCE8D5 0%, #72CEA8 28%, #1C9B6B 58%, #007A4F 95%)'
+    : isConnecting
+      ? 'radial-gradient(circle at 50% 88%, #FDE68A 0%, #FBBF24 30%, #D97706 65%, #92400E 100%)'
+      : `radial-gradient(circle at 50% 88%, #F8E8D4 0%, #F1C8A8 28%, #E59B78 58%, ${theme.accent} 98%)`;
+
+  const powerIconColor = isConnected
+    ? theme.connected
+    : isConnecting
+      ? '#D97706'
+      : theme.id === 'classic'
+        ? '#6D1D46'
+        : theme.accent;
+
   return (
-    <div className="flex flex-col items-center justify-between gap-6 py-4 px-4 sm:px-6 min-h-[calc(100vh-140px)] lg:min-h-0">
-      {/* Status Headline */}
-      <div className="text-center space-y-1.5 pt-2">
-        <div className="inline-flex items-center gap-2 text-sm font-medium text-slate-600 dark:text-slate-300">
+    <div className="flex flex-col items-center pb-24 lg:pb-6 overflow-hidden">
+      {/* ExpressVPN 12.72.1 Concentric Arch Hero Banner */}
+      <div className="relative w-full h-56 sm:h-60 flex flex-col items-center justify-end select-none">
+        {/* Top Concentric Arches */}
+        <div
+          className="absolute inset-x-0 top-0 h-44 sm:h-48 overflow-hidden transition-all duration-500"
+          style={{background: archGradient}}
+        >
+          {/* Layered translucent semi-circular ExpressVPN rings */}
+          <div
+            className="absolute left-1/2 -translate-x-1/2 -bottom-24 w-[380px] h-[380px] rounded-full border border-white/25 bg-white/10 pointer-events-none"
+          />
+          <div
+            className="absolute left-1/2 -translate-x-1/2 -bottom-24 w-[280px] h-[280px] rounded-full border border-white/30 bg-white/15 pointer-events-none"
+          />
+          <div
+            className="absolute left-1/2 -translate-x-1/2 -bottom-24 w-[190px] h-[190px] rounded-full border border-white/40 bg-white/20 pointer-events-none"
+          />
+          {isConnected && (
+            <div
+              className="absolute left-1/2 -translate-x-1/2 -bottom-16 w-[160px] h-[160px] rounded-full animate-express-ring pointer-events-none"
+              style={{backgroundColor: theme.connectedRing}}
+            />
+          )}
+        </div>
+
+        {/* Crisp White ExpressVPN Circular Power Button */}
+        <button
+          type="button"
+          onClick={onToggleConnect}
+          aria-label={isConnected ? t.disconnect : t.connect}
+          className="relative z-10 w-28 h-28 rounded-full bg-white dark:bg-[#1E252D] flex items-center justify-center shadow-[0_14px_34px_rgba(0,0,0,0.16)] border border-black/5 dark:border-white/10 transition-transform duration-150 active:scale-95 focus-visible:outline-none focus-visible:ring-4 cursor-pointer"
+        >
+          <Power
+            className={`w-11 h-11 stroke-[2.3] ${isConnecting ? 'animate-spin' : ''}`}
+            style={{color: powerIconColor}}
+          />
+        </button>
+      </div>
+
+      {/* ExpressVPN Protection Status Row */}
+      <div className="text-center space-y-1 mt-4 px-4">
+        <div className="inline-flex items-center gap-2">
           {isConnected ? (
-            <ShieldCheck className="w-4 h-4 shrink-0" style={{color: theme.connected}} />
+            <Lock className="w-5 h-5 shrink-0" style={{color: theme.connected}} />
           ) : (
-            <ShieldOff className="w-4 h-4 shrink-0 text-slate-400" />
+            <Unlock
+              className="w-5 h-5 shrink-0"
+              style={{color: isConnecting ? '#D97706' : '#334155'}}
+            />
           )}
           <span
-            className="font-display text-lg font-bold tracking-tight"
+            className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100"
             style={{
               color: isConnected ? theme.connected : isConnecting ? '#D97706' : undefined,
             }}
@@ -134,99 +184,28 @@ export function HomeScreen({
         </p>
       </div>
 
-      {/* ExpressVPN-Style Central Power Button */}
-      <div className="relative flex items-center justify-center my-2">
-        {isConnected && (
-          <div
-            className="absolute w-48 h-48 rounded-full animate-express-ring pointer-events-none"
-            style={{backgroundColor: theme.connectedRing}}
-          />
-        )}
-        <div
-          className="w-44 h-44 rounded-full flex items-center justify-center transition-colors duration-200"
-          style={{
-            backgroundColor: isConnected
-              ? `${theme.connected}18`
-              : isConnecting
-                ? 'rgba(217, 119, 6, 0.14)'
-                : `${theme.accent}14`,
-          }}
-        >
-          <button
-            type="button"
-            onClick={onToggleConnect}
-            aria-label={isConnected ? t.disconnect : t.connect}
-            className="w-32 h-32 rounded-full flex items-center justify-center text-white shadow-lg transition-transform duration-150 active:scale-95 focus-visible:outline-none focus-visible:ring-4 cursor-pointer"
-            style={{
-              backgroundColor: powerRingColor,
-              boxShadow: `0 14px 32px -6px ${powerRingColor}55`,
-            }}
-          >
-            <Power className={`w-12 h-12 stroke-[2.4] ${isConnecting ? 'animate-spin' : ''}`} />
-          </button>
-        </div>
-      </div>
-
-      {/* Live Session Stats (Only when connected) */}
-      {isConnected && (
-        <div className="w-full max-w-md grid grid-cols-3 gap-2 rounded-2xl border border-black/8 dark:border-white/10 bg-white/80 dark:bg-white/5 px-4 py-3">
-          <div className="flex flex-col items-center text-center">
-            <span className="flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
-              <ArrowDown className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
-              {t.download}
-            </span>
-            <span className="font-mono-num text-sm font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
-              {formatSpeed(connection.rxSpeedBps)}
-            </span>
-            <span className="font-mono-num text-[11px] text-slate-400">
-              {formatBytes(connection.rxBytes)}
-            </span>
-          </div>
-
-          <div className="flex flex-col items-center text-center border-x border-black/8 dark:border-white/10 px-2">
-            <span className="text-[11px] text-slate-500 dark:text-slate-400">{t.duration}</span>
-            <span className="font-mono-num text-sm font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
-              {formatDuration(elapsedMs)}
-            </span>
-            <span className="text-[11px] text-slate-400 truncate max-w-full">
-              {selectedConfig?.protocol}
-            </span>
-          </div>
-
-          <div className="flex flex-col items-center text-center">
-            <span className="flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
-              <ArrowUp className="w-3 h-3 text-sky-600 dark:text-sky-400" />
-              {t.upload}
-            </span>
-            <span className="font-mono-num text-sm font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
-              {formatSpeed(connection.txSpeedBps)}
-            </span>
-            <span className="font-mono-num text-[11px] text-slate-400">
-              {formatBytes(connection.txBytes)}
-            </span>
-          </div>
-        </div>
-      )}
-
-      {/* ExpressVPN Location Picker Card + Protocol Selector */}
-      <div className="w-full max-w-md space-y-3">
+      {/* Main ExpressVPN Location Card & Protocol Bar */}
+      <div className="w-full max-w-md px-4 sm:px-6 mt-5 space-y-3.5">
+        {/* ExpressVPN Selected Location Card */}
         <button
           type="button"
           onClick={onOpenLocations}
-          className="w-full min-h-[64px] rounded-2xl border border-black/8 dark:border-white/10 bg-white dark:bg-white/5 px-4 py-3 flex items-center justify-between gap-3 text-start transition-colors hover:bg-black/[0.02] dark:hover:bg-white/[0.08] active:scale-[0.99] cursor-pointer"
+          className="w-full min-h-[68px] rounded-2xl border border-black/8 dark:border-white/10 bg-white dark:bg-[#1B222A] shadow-[0_3px_14px_rgba(0,0,0,0.05)] px-4 py-3 flex items-center justify-between gap-3 text-start transition-colors hover:bg-black/[0.015] dark:hover:bg-white/[0.06] active:scale-[0.99] cursor-pointer"
         >
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-full bg-slate-100 dark:bg-white/10 flex items-center justify-center text-xl shrink-0">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="w-10 h-8 rounded-lg bg-slate-100 dark:bg-white/10 flex items-center justify-center text-2xl shrink-0">
               {selectedConfig ? (selectedConfig.countryCode === 'DOH' ? '🛡️' : country?.flag) : '🌐'}
             </div>
             <div className="min-w-0">
-              <div className="text-xs text-slate-500 dark:text-slate-400">{t.selectedLocation}</div>
-              <div className="font-display font-semibold text-sm text-slate-900 dark:text-slate-100 truncate">
+              <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                {t.selectedLocation}
+              </div>
+              <div className="font-display font-bold text-[15px] text-slate-900 dark:text-slate-100 truncate">
                 {selectedConfig ? selectedConfig.name : t.chooseLocation}
               </div>
               {selectedConfig && (
-                <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  <span>{selectedConfig.protocol}</span>
+                <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  <span className="font-semibold">{selectedConfig.protocol}</span>
                   {countryLabel && (
                     <>
                       <span aria-hidden="true">·</span>
@@ -236,8 +215,8 @@ export function HomeScreen({
                   {typeof selectedConfig.latencyMs === 'number' && (
                     <>
                       <span aria-hidden="true">·</span>
-                      <span className="font-mono-num text-emerald-600 dark:text-emerald-400">
-                        {selectedConfig.latencyMs} ms
+                      <span className="font-mono-num font-semibold text-emerald-600 dark:text-emerald-400">
+                        {selectedConfig.latencyMs}ms
                       </span>
                     </>
                   )}
@@ -245,19 +224,65 @@ export function HomeScreen({
               )}
             </div>
           </div>
-          <ChevronRight
-            className={`w-5 h-5 text-slate-400 shrink-0 ${isRtl ? 'rotate-180' : ''}`}
-          />
+
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200 shrink-0">
+            <span>{lang === 'fa' ? 'تغییر' : 'Change'}</span>
+            <MapPin className="w-4 h-4 text-slate-700 dark:text-slate-300" />
+          </div>
         </button>
 
+        {/* Live Session Stats (Only when connected) */}
+        {isConnected && (
+          <div className="w-full grid grid-cols-3 gap-2 rounded-2xl border border-black/8 dark:border-white/10 bg-white dark:bg-[#1B222A] shadow-[0_3px_14px_rgba(0,0,0,0.05)] px-4 py-3">
+            <div className="flex flex-col items-center text-center">
+              <span className="flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
+                <ArrowDown className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                {t.download}
+              </span>
+              <span className="font-mono-num text-sm font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
+                {formatSpeed(connection.rxSpeedBps)}
+              </span>
+              <span className="font-mono-num text-[11px] text-slate-400">
+                {formatBytes(connection.rxBytes)}
+              </span>
+            </div>
+
+            <div className="flex flex-col items-center text-center border-x border-black/8 dark:border-white/10 px-2">
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">{t.duration}</span>
+              <span className="font-mono-num text-sm font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
+                {formatDuration(elapsedMs)}
+              </span>
+              <span className="text-[11px] text-slate-400 truncate max-w-full">
+                {selectedConfig?.protocol}
+              </span>
+            </div>
+
+            <div className="flex flex-col items-center text-center">
+              <span className="flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
+                <ArrowUp className="w-3 h-3 text-sky-600 dark:text-sky-400" />
+                {t.upload}
+              </span>
+              <span className="font-mono-num text-sm font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
+                {formatSpeed(connection.txSpeedBps)}
+              </span>
+              <span className="font-mono-num text-[11px] text-slate-400">
+                {formatBytes(connection.txBytes)}
+              </span>
+            </div>
+          </div>
+        )}
+
         {/* Protocol Switcher Bar */}
-        <div className="rounded-2xl border border-black/8 dark:border-white/10 bg-white dark:bg-white/5 p-3">
-          <div className="flex items-center justify-between mb-2 px-1">
-            <span className="flex items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-slate-400">
+        <div className="rounded-2xl border border-black/8 dark:border-white/10 bg-white dark:bg-[#1B222A] shadow-[0_3px_14px_rgba(0,0,0,0.05)] p-3.5">
+          <div className="flex items-center justify-between mb-2.5 px-0.5">
+            <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300">
               <SlidersHorizontal className="w-3.5 h-3.5" />
               {t.protocol}
             </span>
-            <span className="text-xs font-medium text-slate-700 dark:text-slate-200">
+            <span
+              className="text-xs font-bold"
+              style={{color: theme.connected}}
+            >
               {protocols.find((p) => p.id === protocolFilter)?.label}
             </span>
           </div>
@@ -269,7 +294,7 @@ export function HomeScreen({
                   key={p.id}
                   type="button"
                   onClick={() => onChangeProtocol(p.id)}
-                  className={`min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  className={`min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                     active
                       ? 'text-white shadow-sm'
                       : 'bg-slate-100 dark:bg-white/8 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-white/12'

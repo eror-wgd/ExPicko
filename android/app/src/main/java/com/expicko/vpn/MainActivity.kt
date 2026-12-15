@@ -3,6 +3,9 @@ package com.expicko.vpn
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -21,12 +24,20 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.webkit.WebViewAssetLoader
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
+    private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private var pendingVpnPayload: String? = null
+    private var pendingExportContent: String? = null
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
 
     private val vpnPermissionLauncher = registerForActivityResult(
@@ -41,7 +52,8 @@ class MainActivity : AppCompatActivity() {
                 VpnSnapshot(
                     status = "disconnected",
                     configId = null,
-                    error = "VPN permission denied"
+                    error = "VPN permission denied",
+                    errorTimestamp = System.currentTimeMillis()
                 )
             )
         }
@@ -67,6 +79,24 @@ class MainActivity : AppCompatActivity() {
             cb.onReceiveValue(uris.toTypedArray())
         } else {
             cb.onReceiveValue(null)
+        }
+    }
+
+    private val exportFileLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val content = pendingExportContent
+        pendingExportContent = null
+        val uri = result.data?.data
+        if (result.resultCode == Activity.RESULT_OK && uri != null && content != null) {
+            activityScope.launch {
+                try {
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(content.toByteArray(Charsets.UTF_8))
+                    }
+                } catch (_: Exception) {
+                }
+            }
         }
     }
 
@@ -97,9 +127,13 @@ class MainActivity : AppCompatActivity() {
                     val stream = try {
                         assets.open(target)
                     } catch (_: Exception) {
-                        try {
-                            assets.open("www/index.html")
-                        } catch (_: Exception) {
+                        if (!clean.contains('.')) {
+                            try {
+                                assets.open("www/index.html")
+                            } catch (_: Exception) {
+                                return null
+                            }
+                        } else {
                             return null
                         }
                     }
@@ -184,11 +218,73 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         VpnStateHolder.listener = null
+        activityScope.cancel()
         super.onDestroy()
+    }
+
+    fun runAsyncBridgeTask(reqId: String, block: () -> String) {
+        activityScope.launch {
+            val resultJson = try {
+                block()
+            } catch (_: Exception) {
+                "{}"
+            }
+            val escapedId = JSONObject.quote(reqId)
+            val escapedPayload = JSONObject.quote(resultJson)
+            runOnUiThread {
+                webView.evaluateJavascript(
+                    "window.__expickoNativeCallback && window.__expickoNativeCallback($escapedId, $escapedPayload);",
+                    null
+                )
+            }
+        }
+    }
+
+    fun readSystemClipboard(): String {
+        return try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = cm.primaryClip
+            if (clip != null && clip.itemCount > 0) {
+                clip.getItemAt(0).coerceToText(this)?.toString() ?: ""
+            } else {
+                ""
+            }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    fun writeSystemClipboard(text: String): Boolean {
+        return try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("ExPickoVPN", text))
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun requestExportFile(fileName: String, content: String) {
+        runOnUiThread {
+            pendingExportContent = content
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+                putExtra(Intent.EXTRA_TITLE, fileName)
+            }
+            exportFileLauncher.launch(intent)
+        }
     }
 
     fun requestStartVpn(payloadJson: String) {
         runOnUiThread {
+            val configId = try {
+                JSONObject(payloadJson).optString("configId").ifBlank { null }
+            } catch (_: Exception) {
+                null
+            }
+            VpnStateHolder.update(VpnSnapshot(status = "connecting", configId = configId))
+
             val prepareIntent = VpnService.prepare(this)
             if (prepareIntent != null) {
                 pendingVpnPayload = payloadJson

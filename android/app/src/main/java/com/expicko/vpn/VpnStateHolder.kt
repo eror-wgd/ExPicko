@@ -11,7 +11,8 @@ data class VpnSnapshot(
     val txBytes: Long = 0L,
     val rxSpeedBps: Long = 0L,
     val txSpeedBps: Long = 0L,
-    val error: String? = null
+    val error: String? = null,
+    val errorTimestamp: Long = 0L
 ) {
     fun toJson(): String {
         val obj = JSONObject()
@@ -24,6 +25,7 @@ data class VpnSnapshot(
         obj.put("rxSpeedBps", rxSpeedBps)
         obj.put("txSpeedBps", txSpeedBps)
         if (error != null) obj.put("error", error)
+        obj.put("errorTimestamp", errorTimestamp)
         return obj.toString()
     }
 }
