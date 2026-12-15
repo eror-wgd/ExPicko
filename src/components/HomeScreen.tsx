@@ -117,15 +117,18 @@ export function HomeScreen({
     return v2raySettings.useHevTun ? 'Xray-core + Hev TUN' : 'Xray-core';
   })();
 
+  const isXrayConfig =
+    !selectedConfig || selectedConfig.category === 'v2ray' || selectedConfig.category === 'json';
+
   const activeDnsDisplay = (() => {
     if (connection.activeDnsUsed) return connection.activeDnsUsed;
-    if (!selectedConfig) return v2raySettings.vpnDns;
+    if (!selectedConfig || isXrayConfig) return null;
     if (selectedConfig.protocol === 'DoH') return selectedConfig.dohUrl || selectedConfig.host;
     if (selectedConfig.protocol === 'DNS') return selectedConfig.dns?.primary || selectedConfig.host;
     if (selectedConfig.protocol === 'WireGuard') {
-      return (selectedConfig.wireguard?.dns || v2raySettings.vpnDns).split(',')[0].trim();
+      return (selectedConfig.wireguard?.dns || '1.1.1.1').split(',')[0].trim();
     }
-    return v2raySettings.vpnDns;
+    return null;
   })();
 
   // ExpressVPN 12.72.1 concentric arch palette
@@ -202,7 +205,9 @@ export function HomeScreen({
           {isConnected
             ? connection.wgFallbackToDns
               ? t.dnsFallbackBanner
-              : `${activeCoreLabel} · ${activeDnsDisplay}`
+              : isXrayConfig
+                ? `${activeCoreLabel} · ${selectedConfig?.protocol || 'Xray'}${countryLabel ? ` · ${countryLabel}` : ''}`
+                : `${activeCoreLabel} · ${activeDnsDisplay || selectedConfig?.protocol || ''}`
             : selectedConfig
               ? t.tapToConnect
               : t.selectConfigFirst}
@@ -359,7 +364,15 @@ export function HomeScreen({
                 {activeCoreLabel}
               </div>
               <div className="text-[11px] text-emerald-100/85 truncate">
-                {t.activeDnsLabel}: <span className="font-mono-num font-semibold">{activeDnsDisplay}</span>
+                {isXrayConfig ? (
+                  <>
+                    {t.routingMode}: <span className="font-semibold">{v2raySettings.routingMode}</span> · MTU {v2raySettings.vpnMtu}
+                  </>
+                ) : (
+                  <>
+                    {t.activeDnsLabel}: <span className="font-mono-num font-semibold">{activeDnsDisplay}</span>
+                  </>
+                )}
               </div>
             </div>
 

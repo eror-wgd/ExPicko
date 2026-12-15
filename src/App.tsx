@@ -20,6 +20,7 @@ import {
 import {getLanguageDir, getTranslations} from './utils/i18n.ts';
 import {
   isNativeAndroid,
+  nativeDetectExitCountry,
   nativeFetchSubscription,
   nativeGeoip,
   nativeGetVpnState,
@@ -77,6 +78,7 @@ export default function App() {
 
   const [pingingIds, setPingingIds] = useState<Set<string>>(new Set());
   const [isPingingAll, setIsPingingAll] = useState(false);
+  const [isDetectingExitIps, setIsDetectingExitIps] = useState(false);
 
   const [toast, setToast] = useState<{msg: string; isError: boolean} | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -202,6 +204,92 @@ export default function App() {
     }
   }, [configs, enrichCountriesViaGeoIp]);
 
+  // Probe true outbound Exit-IP countries through Xray SOCKS5 (resolves Cloudflare/CDN entry IPs to real exit country)
+  const detectExitCountriesSilent = useCallback(
+    async (targetConfigs: VpnConfig[]): Promise<number> => {
+      if (!isNativeAndroid()) return 0;
+      const xrayTargets = targetConfigs.filter(
+        (c) => (c.category === 'v2ray' || c.category === 'json') && !c.countryVerifiedByExitIp
+      );
+      if (xrayTargets.length === 0) return 0;
+      const queue = [...xrayTargets];
+      let updatedCount = 0;
+      const workers = Array.from({length: Math.min(2, queue.length)}, async () => {
+        while (queue.length > 0) {
+          const next = queue.shift();
+          if (!next) continue;
+          const exitCc = await nativeDetectExitCountry(next, v2raySettings);
+          if (exitCc) {
+            updatedCount++;
+            setConfigs((prev) =>
+              prev.map((item) =>
+                item.id === next.id
+                  ? {
+                      ...item,
+                      countryCode: exitCc,
+                      countryVerifiedByIp: true,
+                      countryVerifiedByExitIp: true,
+                    }
+                  : item
+              )
+            );
+          }
+        }
+      });
+      await Promise.all(workers);
+      return updatedCount;
+    },
+    [v2raySettings]
+  );
+
+  const handleDetectExitCountries = useCallback(
+    async (visible: VpnConfig[]) => {
+      if (isDetectingExitIps) return;
+      const xrayVisible = visible.filter((c) => c.category === 'v2ray' || c.category === 'json');
+      if (xrayVisible.length === 0) return;
+
+      if (!isNativeAndroid()) {
+        await enrichCountriesViaGeoIp(xrayVisible);
+        return;
+      }
+
+      setIsDetectingExitIps(true);
+      try {
+        const queue = [...xrayVisible];
+        let updatedCount = 0;
+        const workers = Array.from({length: Math.min(2, queue.length)}, async () => {
+          while (queue.length > 0) {
+            const next = queue.shift();
+            if (!next) continue;
+            const exitCc = await nativeDetectExitCountry(next, v2raySettings);
+            if (exitCc) {
+              updatedCount++;
+              setConfigs((prev) =>
+                prev.map((item) =>
+                  item.id === next.id
+                    ? {
+                        ...item,
+                        countryCode: exitCc,
+                        countryVerifiedByIp: true,
+                        countryVerifiedByExitIp: true,
+                      }
+                    : item
+                )
+              );
+            }
+          }
+        });
+        await Promise.all(workers);
+        if (updatedCount > 0) {
+          showToast(`${t.detectExitIp}: ${updatedCount}`);
+        }
+      } finally {
+        setIsDetectingExitIps(false);
+      }
+    },
+    [enrichCountriesViaGeoIp, isDetectingExitIps, showToast, t.detectExitIp, v2raySettings]
+  );
+
   const handleAddConfigs = useCallback(
     (incoming: VpnConfig[]) => {
       setConfigs((prev) => {
@@ -209,9 +297,19 @@ export default function App() {
         return next;
       });
       setSelectedConfigId((prevSelected) => prevSelected || incoming[0]?.id || null);
-      void enrichCountriesViaGeoIp(incoming);
+      void (async () => {
+        await enrichCountriesViaGeoIp(incoming);
+        if (isNativeAndroid()) {
+          const xrayBatch = incoming
+            .filter((c) => c.category === 'v2ray' || c.category === 'json')
+            .slice(0, 12);
+          if (xrayBatch.length > 0) {
+            await detectExitCountriesSilent(xrayBatch);
+          }
+        }
+      })();
     },
-    [enrichCountriesViaGeoIp]
+    [detectExitCountriesSilent, enrichCountriesViaGeoIp]
   );
 
   const fetchSubRaw = useCallback(async (url: string): Promise<string | null> => {
@@ -247,14 +345,24 @@ export default function App() {
               : s
           )
         );
-        void enrichCountriesViaGeoIp(parsed);
+        void (async () => {
+          await enrichCountriesViaGeoIp(parsed);
+          if (isNativeAndroid()) {
+            const xrayBatch = parsed
+              .filter((c) => c.category === 'v2ray' || c.category === 'json')
+              .slice(0, 12);
+            if (xrayBatch.length > 0) {
+              await detectExitCountriesSilent(xrayBatch);
+            }
+          }
+        })();
       } catch {
         setSubscriptions((prev) =>
           prev.map((s) => (s.id === sub.id ? {...s, status: 'error'} : s))
         );
       }
     },
-    [enrichCountriesViaGeoIp, fetchSubRaw]
+    [detectExitCountriesSilent, enrichCountriesViaGeoIp, fetchSubRaw]
   );
 
   const handleAddSubscription = useCallback(
@@ -301,18 +409,27 @@ export default function App() {
   }, [subscriptions, refreshSubscription]);
 
   const pingSingleConfig = useCallback(
-    async (cfg: VpnConfig): Promise<{ok: boolean; latencyMs: number | null; usedDnsFallback: boolean}> => {
+    async (
+      cfg: VpnConfig,
+      detectExitCountryOnXray = true
+    ): Promise<{ok: boolean; latencyMs: number | null; usedDnsFallback: boolean}> => {
       setPingingIds((prev) => new Set(prev).add(cfg.id));
       try {
         let latencyMs: number | null = null;
         let usedDnsFallback = false;
         let ok = false;
+        let exitCountryCode: string | null = null;
 
         if (isNativeAndroid()) {
-          const nativeRes = await nativePing(cfg, v2raySettings);
+          const wantExit =
+            detectExitCountryOnXray &&
+            (cfg.category === 'v2ray' || cfg.category === 'json') &&
+            !cfg.countryVerifiedByExitIp;
+          const nativeRes = await nativePing(cfg, v2raySettings, wantExit);
           latencyMs = nativeRes.latencyMs;
           usedDnsFallback = nativeRes.usedDnsFallback;
           ok = nativeRes.ok;
+          exitCountryCode = nativeRes.exitCountryCode || null;
         } else {
           let body: Record<string, unknown> = {host: cfg.host, port: cfg.port, mode: 'tcp'};
           if (cfg.protocol === 'DoH') {
@@ -320,7 +437,7 @@ export default function App() {
           } else if (cfg.protocol === 'DNS') {
             body = {mode: 'dns', host: cfg.host, port: cfg.port || 53};
           } else if (cfg.protocol === 'WireGuard') {
-            const firstDns = (cfg.wireguard?.dns || v2raySettings.vpnDns || '9.9.9.9')
+            const firstDns = (cfg.wireguard?.dns || '1.1.1.1')
               .split(',')[0]
               .trim();
             const {host: fbHost, port: fbPort} = extractHostPortFromDns(firstDns);
@@ -351,7 +468,18 @@ export default function App() {
         setConfigs((prev) =>
           prev.map((item) =>
             item.id === cfg.id
-              ? {...item, latencyMs, lastPingUsedDnsFallback: usedDnsFallback}
+              ? {
+                  ...item,
+                  latencyMs,
+                  lastPingUsedDnsFallback: usedDnsFallback,
+                  ...(exitCountryCode
+                    ? {
+                        countryCode: exitCountryCode,
+                        countryVerifiedByIp: true,
+                        countryVerifiedByExitIp: true,
+                      }
+                    : {}),
+                }
               : item
           )
         );
@@ -382,7 +510,7 @@ export default function App() {
         const workers = Array.from({length: Math.min(concurrency, queue.length)}, async () => {
           while (queue.length > 0) {
             const next = queue.shift();
-            if (next) await pingSingleConfig(next);
+            if (next) await pingSingleConfig(next, false);
           }
         });
         await Promise.all(workers);
@@ -444,12 +572,22 @@ export default function App() {
         const exitCc = ev.exitCountryCode;
         setConfigs((prev) => {
           const target = prev.find((c) => c.id === ev.configId);
-          if (!target || (target.countryCode === exitCc && target.countryVerifiedByIp)) {
+          if (
+            !target ||
+            (target.countryCode === exitCc &&
+              target.countryVerifiedByIp &&
+              target.countryVerifiedByExitIp)
+          ) {
             return prev;
           }
           return prev.map((c) =>
             c.id === ev.configId
-              ? {...c, countryCode: exitCc, countryVerifiedByIp: true}
+              ? {
+                  ...c,
+                  countryCode: exitCc,
+                  countryVerifiedByIp: true,
+                  countryVerifiedByExitIp: true,
+                }
               : c
           );
         });
@@ -552,9 +690,9 @@ export default function App() {
     if (selectedConfig.protocol === 'WireGuard') {
       const result = await pingSingleConfig(selectedConfig);
       const wgDns =
-        (selectedConfig.wireguard?.dns || v2raySettings.vpnDns || '9.9.9.9')
+        (selectedConfig.wireguard?.dns || '1.1.1.1')
           .split(',')[0]
-          .trim() || '9.9.9.9';
+          .trim() || '1.1.1.1';
       const fellBackToDns = !result.ok || result.usedDnsFallback;
 
       setConnection({
@@ -770,11 +908,13 @@ export default function App() {
               countryOrder={countryOrder}
               pingingIds={pingingIds}
               isPingingAll={isPingingAll}
+              isDetectingExitIps={isDetectingExitIps}
               onChangeProtocol={setProtocolFilter}
               onReorderCountry={handleReorderCountry}
               onSelectConfig={handleSelectConfig}
               onPingConfig={pingSingleConfig}
               onPingAll={handlePingAll}
+              onDetectExitIps={handleDetectExitCountries}
               onEditConfig={(cfg) => {
                 if (cfg.secret) {
                   showToast(t.secretProtectedMsg, true);

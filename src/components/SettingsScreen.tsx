@@ -170,20 +170,25 @@ export function SettingsScreen({
         </div>
       </section>
 
-      {/* Section 2: V2rayNG Core Settings (matching screenshot) */}
+      {/* Section 2: V2ray & JSON Core Settings */}
       <section className="rounded-2xl border border-black/8 dark:border-white/10 bg-white dark:bg-white/5 overflow-hidden">
-        <div className="px-4 py-3 border-b border-black/6 dark:border-white/8 flex items-center justify-between">
-          <h3 className="font-display font-semibold text-sm text-slate-900 dark:text-slate-100">
-            {t.v2raySettingsSection}
-          </h3>
-          <button
-            type="button"
-            onClick={() => onUpdateV2ray(DEFAULT_V2RAY_SETTINGS)}
-            className="text-xs font-medium text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 flex items-center gap-1 cursor-pointer"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            {t.resetDefaults}
-          </button>
+        <div className="px-4 py-3 border-b border-black/6 dark:border-white/8 space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="font-display font-semibold text-sm text-slate-900 dark:text-slate-100">
+              {t.v2raySettingsSection}
+            </h3>
+            <button
+              type="button"
+              onClick={() => onUpdateV2ray(DEFAULT_V2RAY_SETTINGS)}
+              className="text-xs font-medium text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 flex items-center gap-1 cursor-pointer shrink-0"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              {t.resetDefaults}
+            </button>
+          </div>
+          <p className="text-[11px] text-amber-700 dark:text-amber-300/90 leading-relaxed">
+            {t.v2raySettingsNote}
+          </p>
         </div>
 
         <div className="divide-y divide-black/6 dark:divide-white/8">

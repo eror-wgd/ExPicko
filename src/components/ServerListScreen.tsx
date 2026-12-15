@@ -6,6 +6,7 @@ import {
   Check,
   ChevronDown,
   Download,
+  Globe2,
   Lock,
   MoreVertical,
   Pencil,
@@ -35,11 +36,13 @@ interface ServerListScreenProps {
   countryOrder: string[];
   pingingIds: Set<string>;
   isPingingAll: boolean;
+  isDetectingExitIps?: boolean;
   onChangeProtocol: (p: ProtocolFilter) => void;
   onReorderCountry: (code: string, direction: 'up' | 'down', visibleOrder: string[]) => void;
   onSelectConfig: (cfg: VpnConfig) => void;
   onPingConfig: (cfg: VpnConfig) => void;
   onPingAll: (visibleConfigs: VpnConfig[]) => void;
+  onDetectExitIps?: (visibleConfigs: VpnConfig[]) => void;
   onEditConfig: (cfg: VpnConfig) => void;
   onExportConfig: (cfg: VpnConfig) => void;
   onDeleteConfig: (id: string) => void;
@@ -59,11 +62,13 @@ export function ServerListScreen({
   countryOrder,
   pingingIds,
   isPingingAll,
+  isDetectingExitIps = false,
   onChangeProtocol,
   onReorderCountry,
   onSelectConfig,
   onPingConfig,
   onPingAll,
+  onDetectExitIps,
   onEditConfig,
   onExportConfig,
   onDeleteConfig,
@@ -111,6 +116,11 @@ export function ServerListScreen({
       );
     });
   }, [configs, protocolFilter, viewMode, searchQuery]);
+
+  const hasXrayVisible = useMemo(
+    () => filteredConfigs.some((c) => c.category === 'v2ray' || c.category === 'json'),
+    [filteredConfigs]
+  );
 
   // Dedicated DoH list (outside country groups)
   const dohConfigs = useMemo(
@@ -376,6 +386,18 @@ export function ServerListScreen({
                   <ArrowUpDown className="w-3.5 h-3.5" />
                 )}
                 <span>{reorderMode ? t.doneReordering : t.reorderCountries}</span>
+              </button>
+            )}
+
+            {onDetectExitIps && hasXrayVisible && (
+              <button
+                type="button"
+                onClick={() => onDetectExitIps(filteredConfigs)}
+                disabled={isDetectingExitIps}
+                className="min-h-[36px] px-2.5 rounded-xl border border-black/10 dark:border-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1 hover:bg-black/[0.03] dark:hover:bg-white/10 disabled:opacity-45 cursor-pointer"
+              >
+                <Globe2 className={`w-3.5 h-3.5 ${isDetectingExitIps ? 'animate-spin' : ''}`} />
+                <span>{isDetectingExitIps ? t.detectingExitIp : t.detectExitIp}</span>
               </button>
             )}
 

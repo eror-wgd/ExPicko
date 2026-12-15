@@ -37,6 +37,7 @@ export interface VpnConfig {
   category: Exclude<ProtocolFilter, 'auto'>;
   countryCode: string;
   countryVerifiedByIp?: boolean;
+  countryVerifiedByExitIp?: boolean;
   secret: boolean;
   subscriptionId?: string;
   subscriptionName?: string;

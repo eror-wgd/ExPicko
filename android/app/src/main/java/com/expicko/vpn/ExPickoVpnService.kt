@@ -146,15 +146,13 @@ class ExPickoVpnService : VpnService() {
         try {
             when {
                 category == "v2ray" || category == "json" -> {
-                    startXrayEngine(configId, name, payload.optString("xrayJson"), settings)
+                    startXrayEngine(configId, name, protocol, payload.optString("xrayJson"), settings)
                 }
                 protocol == "WireGuard" -> {
                     val rawConf = payload.optString("rawContent")
                     val wgObj = payload.optJSONObject("wireguard")
-                    val wgDns = wgObj?.optString("dns", "9.9.9.9")
-                        ?.split(",")?.firstOrNull()?.trim().orEmpty().ifEmpty {
-                            settings.optString("vpnDns", "9.9.9.9")
-                        }
+                    val wgDns = wgObj?.optString("dns", "1.1.1.1")
+                        ?.split(",")?.firstOrNull()?.trim().orEmpty().ifEmpty { "1.1.1.1" }
                     startWireGuardWithFallback(configId, name, rawConf, wgDns)
                 }
                 protocol == "DNS" -> {
@@ -197,6 +195,7 @@ class ExPickoVpnService : VpnService() {
     private fun startXrayEngine(
         configId: String,
         name: String,
+        protocol: String,
         xrayJson: String,
         settings: JSONObject
     ) {
@@ -265,27 +264,34 @@ class ExPickoVpnService : VpnService() {
             controller.startLoop(xrayJson, pfd.fd)
         }
 
-        startForegroundCompat("ExPickoVPN · $name", "Connected · $vpnDns")
+        val tunnelLabel = protocol.ifBlank { "Xray" }
+        startForegroundCompat("ExPickoVPN · $name", "Connected · $tunnelLabel Tunnel")
         VpnStateHolder.update(
             VpnSnapshot(
                 status = "connected",
                 configId = configId,
                 wgFallbackToDns = false,
-                activeDnsUsed = vpnDns,
+                activeDnsUsed = null,
                 exitCountryCode = detectedExitCountry
             )
         )
-        startXrayExitCountryProbe(configId, socksPort)
-        startXrayStatsLoop(configId, vpnDns)
+        startXrayExitCountryProbe(configId, name, tunnelLabel, socksPort)
+        startXrayStatsLoop(configId)
     }
 
-    private fun startXrayExitCountryProbe(configId: String, socksPort: Int) {
+    private fun startXrayExitCountryProbe(
+        configId: String,
+        name: String,
+        tunnelLabel: String,
+        socksPort: Int
+    ) {
         exitGeoJob?.cancel()
         exitGeoJob = serviceScope.launch {
-            delay(500)
+            delay(450)
             val cc = queryExitCountryOverSocks(socksPort) ?: return@launch
             if (currentConfigId == configId && isActive) {
                 detectedExitCountry = cc
+                startForegroundCompat("ExPickoVPN · $name", "Connected · $tunnelLabel · $cc")
                 val cur = VpnStateHolder.snapshot
                 if (cur.status == "connected" && cur.configId == configId) {
                     VpnStateHolder.update(cur.copy(exitCountryCode = cc))
@@ -304,7 +310,8 @@ class ExPickoVpnService : VpnService() {
 
             for (probeUrl in listOf(
                 "https://api.country.is/",
-                "http://ip-api.com/json/?fields=status,countryCode"
+                "http://ip-api.com/json/?fields=status,countryCode",
+                "https://ipwho.is/"
             )) {
                 try {
                     val req = Request.Builder().url(probeUrl).build()
@@ -312,7 +319,11 @@ class ExPickoVpnService : VpnService() {
                         if (resp.isSuccessful) {
                             val body = resp.body?.string() ?: return@use
                             val j = JSONObject(body)
-                            val cc = (j.optString("country").ifBlank { j.optString("countryCode") })
+                            val cc = (
+                                j.optString("country")
+                                    .ifBlank { j.optString("countryCode") }
+                                    .ifBlank { j.optString("country_code") }
+                            )
                                 .trim()
                                 .uppercase()
                             if (cc.length == 2 && cc != "ZZ") return cc
@@ -327,7 +338,7 @@ class ExPickoVpnService : VpnService() {
         }
     }
 
-    private fun startXrayStatsLoop(configId: String, vpnDns: String) {
+    private fun startXrayStatsLoop(configId: String) {
         statsJob?.cancel()
         statsJob = serviceScope.launch {
             var prevRx = 0L
@@ -357,7 +368,7 @@ class ExPickoVpnService : VpnService() {
                         status = "connected",
                         configId = configId,
                         wgFallbackToDns = false,
-                        activeDnsUsed = vpnDns,
+                        activeDnsUsed = null,
                         exitCountryCode = detectedExitCountry,
                         rxBytes = totalRx,
                         txBytes = totalTx,
