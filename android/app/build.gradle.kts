@@ -9,7 +9,7 @@ android {
 
     defaultConfig {
         applicationId = "com.expicko.vpn"
-        minSdk = 24
+        minSdk = 29
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
