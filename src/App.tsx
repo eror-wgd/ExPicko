@@ -3,6 +3,7 @@ import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {AddConfigModals, type ModalMode} from './components/AddConfigModals.tsx';
 import {BrandMark} from './components/BrandMark.tsx';
 import {HomeScreen} from './components/HomeScreen.tsx';
+import {OfflineIndicator, PWAInstallButton} from './components/PWAInstallButton.tsx';
 import {ServerListScreen} from './components/ServerListScreen.tsx';
 import {SettingsScreen} from './components/SettingsScreen.tsx';
 import {SubscriptionsScreen} from './components/SubscriptionsScreen.tsx';
@@ -527,6 +528,7 @@ export default function App() {
         </nav>
 
         <div className="flex items-center gap-2 shrink-0">
+          <PWAInstallButton t={t} theme={theme} />
           <button
             type="button"
             onClick={() => setDarkMode(!darkMode)}
@@ -743,6 +745,9 @@ export default function App() {
         }}
         onShowToast={showToast}
       />
+
+      {/* Offline Banner */}
+      <OfflineIndicator t={t} />
 
       {/* Toast Notification */}
       {toast && (

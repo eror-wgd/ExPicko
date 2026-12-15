@@ -147,6 +147,12 @@ const EN = {
   rawConfigEditor: 'Configuration Content',
   noServersMatch: 'No matching servers for this filter',
   resetDefaults: 'Reset V2rayNG Defaults',
+  installApp: 'Install App',
+  installGuideTitle: 'Install ExPickoVPN on Your Device',
+  installGuideAndroid: 'In Chrome on Android, tap the ⋮ menu in the top-right corner and select "Add to Home screen" or "Install app".',
+  installGuideIos: 'In Safari, tap the Share button at the bottom and choose "Add to Home Screen".',
+  offlineBanner: 'Offline Mode — Saved configs remain available',
+  close: 'Close',
 };
 
 const FA: typeof EN = {
@@ -279,6 +285,12 @@ const FA: typeof EN = {
   rawConfigEditor: 'متن کانفیگ',
   noServersMatch: 'سروری برای این فیلتر پیدا نشد',
   resetDefaults: 'بازنشانی تنظیمات V2rayNG',
+  installApp: 'نصب برنامه',
+  installGuideTitle: 'نصب ExPickoVPN روی گوشی',
+  installGuideAndroid: 'در مرورگر کروم اندروید، منوی سه‌نقطه (⋮) بالای صفحه را بزنید و گزینه «Install app» یا «Add to Home screen» را انتخاب کنید.',
+  installGuideIos: 'در مرورگر سافاری آیفون، دکمه Share پایین صفحه را بزنید و گزینه «Add to Home Screen» را انتخاب کنید.',
+  offlineBanner: 'حالت آفلاین — کانفیگ‌های ذخیره‌شده در دسترس هستند',
+  close: 'بستن',
 };
 
 const EXTRA_LANGS: Partial<Record<AppLanguage, Partial<typeof EN>>> = {
