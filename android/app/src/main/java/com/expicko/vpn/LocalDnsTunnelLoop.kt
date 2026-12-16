@@ -114,7 +114,7 @@ class LocalDnsTunnelLoop(
         val resp = if (mode == "DOH" && !dohUrl.isNullOrBlank()) {
             forwardOverDoh(dohUrl, testQuery)
         } else {
-            forwardOverUdpParallel(testQuery)
+            forwardOverUdpParallel(testQuery) ?: forwardOverTcpSequential(testQuery)
         }
         return if (resp != null && resp.size >= 12) {
             rxBytes.addAndGet(resp.size.toLong())
@@ -212,7 +212,7 @@ class LocalDnsTunnelLoop(
         return if (mode == "DOH" && !dohUrl.isNullOrBlank()) {
             forwardOverDoh(dohUrl, dnsQuery)
         } else {
-            forwardOverUdpParallel(dnsQuery)
+            forwardOverUdpParallel(dnsQuery) ?: forwardOverTcpSequential(dnsQuery)
         }
     }
 
@@ -343,6 +343,51 @@ class LocalDnsTunnelLoop(
             } catch (_: Exception) {
             }
         }
+    }
+
+    private fun forwardOverTcpSequential(query: ByteArray): ByteArray? {
+        for ((host, port) in dnsServers) {
+            var sock: Socket? = null
+            try {
+                sock = Socket()
+                vpnService.protect(sock)
+                sock.soTimeout = 2500
+                val addr = InetAddress.getByName(host)
+                sock.connect(InetSocketAddress(addr, port), 2000)
+                val out = sock.getOutputStream()
+                val inp = sock.getInputStream()
+                val lenPrefix = byteArrayOf(
+                    ((query.size ushr 8) and 0xFF).toByte(),
+                    (query.size and 0xFF).toByte()
+                )
+                out.write(lenPrefix)
+                out.write(query)
+                out.flush()
+
+                val hdr = ByteArray(2)
+                var hRead = 0
+                while (hRead < 2) {
+                    val r = inp.read(hdr, hRead, 2 - hRead)
+                    if (r <= 0) break
+                    hRead += r
+                }
+                if (hRead < 2) continue
+                val respLen = ((hdr[0].toInt() and 0xFF) shl 8) or (hdr[1].toInt() and 0xFF)
+                if (respLen < 12 || respLen > 8192) continue
+                val body = ByteArray(respLen)
+                var bRead = 0
+                while (bRead < respLen) {
+                    val r = inp.read(body, bRead, respLen - bRead)
+                    if (r <= 0) break
+                    bRead += r
+                }
+                if (bRead >= 12) return body.copyOf(bRead)
+            } catch (_: Exception) {
+            } finally {
+                try { sock?.close() } catch (_: Exception) {}
+            }
+        }
+        return null
     }
 
     private fun resolveViaBootstrapUdp(hostname: String): List<InetAddress> {

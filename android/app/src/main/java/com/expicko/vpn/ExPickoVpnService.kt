@@ -394,7 +394,7 @@ class ExPickoVpnService : VpnService() {
                     isSecret = isSecret,
                     emitConnectedState = false
                 )
-                tunnelEstablished = probeSocks5WireGuard(socksPort)
+                tunnelEstablished = probeSocks5WireGuard(opId, socksPort)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
@@ -441,59 +441,141 @@ class ExPickoVpnService : VpnService() {
 
     /**
      * Tests real two-way connectivity through Xray's local SOCKS5 proxy without spawning extra Go runtimes.
-     * Succeeds only when the WireGuard peer completes handshake and forwards TCP/UDP traffic.
+     * Note: Xray's SOCKS5 inbound sends REP=0x00 before the WireGuard peer handshake finishes, so we MUST
+     * send real application payloads (HTTP HEAD + DNS-over-TCP) and verify remote server replies.
      */
-    private suspend fun probeSocks5WireGuard(socksPort: Int): Boolean {
-        delay(300)
-        val targets = listOf(
-            Pair(byteArrayOf(1, 1, 1, 1), 80),
-            Pair(byteArrayOf(8, 8, 8, 8), 443)
-        )
-        for ((ipBytes, targetPort) in targets) {
-            var sock: Socket? = null
-            try {
-                sock = Socket()
-                sock.soTimeout = 2800
-                sock.connect(InetSocketAddress("127.0.0.1", socksPort), 1200)
-                val out = sock.getOutputStream()
-                val inp = sock.getInputStream()
-
-                // SOCKS5 no-auth greeting
-                out.write(byteArrayOf(0x05, 0x01, 0x00))
-                out.flush()
-                val authResp = ByteArray(2)
-                if (inp.read(authResp) < 2 || authResp[1].toInt() != 0x00) {
-                    continue
-                }
-
-                // SOCKS5 CONNECT IPv4 target
-                val req = byteArrayOf(
-                    0x05, 0x01, 0x00, 0x01,
-                    ipBytes[0], ipBytes[1], ipBytes[2], ipBytes[3],
-                    ((targetPort ushr 8) and 0xFF).toByte(),
-                    (targetPort and 0xFF).toByte()
-                )
-                out.write(req)
-                out.flush()
-
-                val connResp = ByteArray(10)
-                val readCount = inp.read(connResp)
-                if (readCount >= 2 && connResp[1].toInt() == 0x00) {
-                    if (targetPort == 80) {
-                        out.write("HEAD / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n".toByteArray())
-                        out.flush()
-                        val b = inp.read()
-                        if (b != -1) return true
-                    } else {
-                        return true
-                    }
-                }
-            } catch (_: Throwable) {
-            } finally {
-                try { sock?.close() } catch (_: Throwable) {}
-            }
+    private suspend fun probeSocks5WireGuard(opId: Long, socksPort: Int): Boolean {
+        delay(350)
+        for (attempt in 0 until 2) {
+            if (operationSeq.get() != opId) return false
+            if (probeSocks5HttpHead(socksPort)) return true
+            if (operationSeq.get() != opId) return false
+            if (probeSocks5DnsOverTcp(socksPort)) return true
+            if (attempt == 0) delay(250)
         }
         return false
+    }
+
+    private fun openSocks5TcpTunnel(
+        socksPort: Int,
+        ipBytes: ByteArray,
+        targetPort: Int,
+        timeoutMs: Int
+    ): Socket? {
+        var sock: Socket? = null
+        return try {
+            sock = Socket()
+            sock.soTimeout = timeoutMs
+            sock.connect(InetSocketAddress("127.0.0.1", socksPort), 1200)
+            val out = sock.getOutputStream()
+            val inp = sock.getInputStream()
+
+            // SOCKS5 no-auth greeting
+            out.write(byteArrayOf(0x05, 0x01, 0x00))
+            out.flush()
+            val authResp = ByteArray(2)
+            if (readExact(inp, authResp, 2) < 2 || authResp[1].toInt() != 0x00) {
+                sock.close()
+                return null
+            }
+
+            // SOCKS5 CONNECT IPv4 target
+            val req = byteArrayOf(
+                0x05, 0x01, 0x00, 0x01,
+                ipBytes[0], ipBytes[1], ipBytes[2], ipBytes[3],
+                ((targetPort ushr 8) and 0xFF).toByte(),
+                (targetPort and 0xFF).toByte()
+            )
+            out.write(req)
+            out.flush()
+
+            val connHead = ByteArray(4)
+            if (readExact(inp, connHead, 4) < 4 || connHead[1].toInt() != 0x00) {
+                sock.close()
+                return null
+            }
+            val addrLen = when (connHead[3].toInt() and 0xFF) {
+                0x01 -> 6 // IPv4 (4) + port (2)
+                0x04 -> 18 // IPv6 (16) + port (2)
+                0x03 -> {
+                    val domLen = inp.read()
+                    if (domLen < 0) {
+                        sock.close()
+                        return null
+                    }
+                    domLen + 2
+                }
+                else -> 6
+            }
+            if (addrLen > 0) {
+                val rest = ByteArray(addrLen)
+                if (readExact(inp, rest, addrLen) < addrLen) {
+                    sock.close()
+                    return null
+                }
+            }
+            sock
+        } catch (_: Throwable) {
+            try { sock?.close() } catch (_: Throwable) {}
+            null
+        }
+    }
+
+    private fun probeSocks5HttpHead(socksPort: Int): Boolean {
+        val sock = openSocks5TcpTunnel(socksPort, byteArrayOf(1, 1, 1, 1), 80, 2200) ?: return false
+        return try {
+            sock.use { s ->
+                val out = s.getOutputStream()
+                val inp = s.getInputStream()
+                out.write("HEAD / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n".toByteArray())
+                out.flush()
+                val buf = ByteArray(12)
+                val n = inp.read(buf)
+                n >= 4 &&
+                    buf[0] == 'H'.code.toByte() &&
+                    buf[1] == 'T'.code.toByte() &&
+                    buf[2] == 'T'.code.toByte() &&
+                    buf[3] == 'P'.code.toByte()
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun probeSocks5DnsOverTcp(socksPort: Int): Boolean {
+        val sock = openSocks5TcpTunnel(socksPort, byteArrayOf(8, 8, 8, 8), 53, 2200) ?: return false
+        return try {
+            sock.use { s ->
+                val out = s.getOutputStream()
+                val inp = s.getInputStream()
+                val tcpDnsQuery = byteArrayOf(
+                    0x00, 0x1D, // length = 29 bytes
+                    0x1A, 0x2B, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x03, 0x63, 0x6f, 0x6d,
+                    0x00, 0x00, 0x01, 0x00, 0x01
+                )
+                out.write(tcpDnsQuery)
+                out.flush()
+                val lenHdr = ByteArray(2)
+                if (readExact(inp, lenHdr, 2) < 2) return false
+                val msgLen = ((lenHdr[0].toInt() and 0xFF) shl 8) or (lenHdr[1].toInt() and 0xFF)
+                if (msgLen < 12 || msgLen > 4096) return false
+                val respHeader = ByteArray(12)
+                readExact(inp, respHeader, 12) == 12
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun readExact(inp: java.io.InputStream, buf: ByteArray, count: Int): Int {
+        var total = 0
+        while (total < count) {
+            val n = inp.read(buf, total, count - total)
+            if (n <= 0) break
+            total += n
+        }
+        return total
     }
 
     private suspend fun startDnsOrDohTunnel(
@@ -547,7 +629,11 @@ class ExPickoVpnService : VpnService() {
 
         startForegroundCompat(
             "ExPickoVPN · $name",
-            if (isSecret) "Connected · Protected" else "Connected · $activeDnsLabel"
+            when {
+                isSecret -> "Connected · Protected"
+                wgFallback -> "Connected via DNS · $activeDnsLabel"
+                else -> "Connected · $activeDnsLabel"
+            }
         )
         VpnStateHolder.update(
             VpnSnapshot(
