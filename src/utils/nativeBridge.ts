@@ -16,6 +16,8 @@ export interface NativeVpnEvent {
 
 interface ExPickoNativeBridge {
   isNativeAndroid(): boolean;
+  consumeColdLaunch?(): boolean;
+  openExternalUrl?(url: string): void;
   startVpn(payloadJson: string): void;
   stopVpn(): void;
   getVpnState(): string;
@@ -79,6 +81,29 @@ function invokeNativeAsync(
 export function isNativeAndroid(): boolean {
   try {
     return typeof window !== 'undefined' && Boolean(window.ExPickoNative?.isNativeAndroid());
+  } catch {
+    return false;
+  }
+}
+
+export function nativeConsumeColdLaunch(): boolean {
+  try {
+    if (isNativeAndroid() && typeof window.ExPickoNative?.consumeColdLaunch === 'function') {
+      return Boolean(window.ExPickoNative.consumeColdLaunch());
+    }
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+export function nativeOpenExternalUrl(url: string): boolean {
+  try {
+    if (isNativeAndroid() && typeof window.ExPickoNative?.openExternalUrl === 'function') {
+      window.ExPickoNative.openExternalUrl(url);
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }

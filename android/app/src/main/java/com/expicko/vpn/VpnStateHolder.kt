@@ -44,3 +44,18 @@ object VpnStateHolder {
         listener?.invoke(next)
     }
 }
+
+object AppLaunchState {
+    @Volatile
+    var coldLaunchPending: Boolean = true
+
+    fun consumeColdLaunch(): Boolean {
+        val current = coldLaunchPending
+        coldLaunchPending = false
+        return current
+    }
+
+    fun markColdLaunch() {
+        coldLaunchPending = true
+    }
+}

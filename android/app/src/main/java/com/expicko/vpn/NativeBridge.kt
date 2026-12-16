@@ -8,6 +8,23 @@ class NativeBridge(private val activity: MainActivity) {
     fun isNativeAndroid(): Boolean = true
 
     @JavascriptInterface
+    fun consumeColdLaunch(): Boolean {
+        return try {
+            AppLaunchState.consumeColdLaunch()
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    @JavascriptInterface
+    fun openExternalUrl(url: String) {
+        try {
+            activity.openExternalUrl(url)
+        } catch (_: Throwable) {
+        }
+    }
+
+    @JavascriptInterface
     fun startVpn(payloadJson: String) {
         try {
             activity.requestStartVpn(payloadJson)

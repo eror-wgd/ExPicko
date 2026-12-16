@@ -224,6 +224,21 @@ class MainActivity : AppCompatActivity() {
                 pushSafeAreaToWebView()
             }
 
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest
+            ): Boolean {
+                val urlStr = request.url?.toString() ?: return false
+                if (urlStr.startsWith("https://appassets.androidplatform.net/")) {
+                    return false
+                }
+                if (urlStr.startsWith("https://") || urlStr.startsWith("http://") || urlStr.startsWith("tg://")) {
+                    openExternalUrl(urlStr)
+                    return true
+                }
+                return false
+            }
+
             override fun onRenderProcessGone(
                 view: WebView?,
                 detail: RenderProcessGoneDetail?
@@ -263,10 +278,17 @@ class MainActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (webView.canGoBack()) {
-                    webView.goBack()
-                } else {
-                    finish()
+                try {
+                    webView.evaluateJavascript("window.__expickoHandleBack ? window.__expickoHandleBack() : false") { result ->
+                        if (result == "true") return@evaluateJavascript
+                        if (webView.canGoBack()) {
+                            webView.goBack()
+                        } else {
+                            moveTaskToBack(true)
+                        }
+                    }
+                } catch (_: Throwable) {
+                    moveTaskToBack(true)
                 }
             }
         })
@@ -294,6 +316,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (!isChangingConfigurations) {
+            AppLaunchState.markColdLaunch()
+        }
         VpnStateHolder.listener = null
         activityScope.cancel()
         try {
@@ -301,6 +326,22 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Throwable) {
         }
         super.onDestroy()
+    }
+
+    fun openExternalUrl(rawUrl: String) {
+        val clean = rawUrl.trim()
+        if (!clean.startsWith("https://") && !clean.startsWith("http://") && !clean.startsWith("tg://")) {
+            return
+        }
+        runOnUiThread {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(clean)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(intent)
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     fun runAsyncBridgeTask(reqId: String, block: () -> String) {

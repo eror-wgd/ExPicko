@@ -113,6 +113,11 @@ class ExPickoVpnService : VpnService() {
         super.onRevoke()
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        AppLaunchState.markColdLaunch()
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         operationSeq.incrementAndGet()
         activeJob?.cancel()

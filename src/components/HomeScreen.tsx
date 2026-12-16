@@ -4,12 +4,15 @@ import {
   ArrowUp,
   Check,
   ChevronRight,
+  ExternalLink,
   Lock,
   MapPin,
+  MessageCircle,
   Power,
   Shield,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Unlock,
   X,
 } from 'lucide-react';
@@ -18,6 +21,7 @@ import {createPortal} from 'react-dom';
 import type {ConnectionState, ProtocolFilter, V2raySettings, VpnConfig} from '../types/vpn.ts';
 import {getCountryInfo} from '../utils/countries.ts';
 import type {TranslationDict} from '../utils/i18n.ts';
+import {isNativeAndroid, nativeOpenExternalUrl} from '../utils/nativeBridge.ts';
 import type {ThemePalette} from '../utils/themes.ts';
 
 interface HomeScreenProps {
@@ -566,6 +570,120 @@ export function HomeScreen({
               </div>
             </div>
           </button>
+        </div>
+
+        {/* 4. Bottom ExpressVPN-Map-Styled Support, Creator & Free Configs Card */}
+        <div className="theme-surface relative w-full overflow-hidden rounded-2xl border shadow-[0_4px_16px_rgba(0,0,0,0.04)] p-4 space-y-3">
+          {/* Map-like soft background tint + stylized silhouette waves */}
+          <div
+            className="pointer-events-none absolute inset-0 opacity-65 dark:opacity-35"
+            style={{
+              background: darkMode
+                ? 'linear-gradient(135deg, #13222B 0%, #192B36 100%)'
+                : 'linear-gradient(135deg, #EBF4F2 0%, #DFECE8 100%)',
+            }}
+          />
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 380 140"
+            className="pointer-events-none absolute inset-0 w-full h-full"
+            fill={darkMode ? '#294452' : '#CFE3DC'}
+          >
+            <path d="M18 28c22-12 52-8 66 6 10 10 3 26-12 32-18 8-42 3-52-12-8-10-9-20-2-26zM265 18c26-10 64-4 82 12 14 12 11 32-6 41-20 11-52 8-72-6-16-11-18-35-4-47zM145 86c22-9 50-5 66 8 10 9 7 24-8 31-18 8-45 5-58-8-10-10-10-24 0-31z" />
+          </svg>
+
+          <div className="relative z-10 space-y-2.5">
+            {/* Header row: Support Heading + Creator PICKO badge */}
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="relative flex items-center justify-center w-6 h-6 shrink-0">
+                  <span
+                    className="absolute w-6 h-6 rounded-full opacity-25"
+                    style={{backgroundColor: theme.connected}}
+                  />
+                  <span
+                    className="w-2.5 h-2.5 rounded-full border-2 border-white shadow"
+                    style={{backgroundColor: theme.connected}}
+                  />
+                </span>
+                <span className="font-display font-bold text-[13px] text-slate-900 dark:text-slate-100 truncate">
+                  {t.supportCardHeading}
+                </span>
+              </div>
+
+              <div className="theme-surface px-2.5 py-1 rounded-xl border shadow-xs flex items-center gap-1.5 text-[11px] shrink-0">
+                <span className="text-slate-500 dark:text-slate-400">{t.creatorLabel}</span>
+                <span className="font-display font-extrabold tracking-wide" style={{color: theme.accent}}>
+                  PICKO
+                </span>
+              </div>
+            </div>
+
+            {/* Interactive Telegram Links */}
+            <div className="space-y-2">
+              <a
+                href="https://t.me/KhodePICKO"
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => {
+                  if (isNativeAndroid()) {
+                    e.preventDefault();
+                    nativeOpenExternalUrl('https://t.me/KhodePICKO');
+                  }
+                }}
+                className="theme-surface w-full min-h-[46px] px-3.5 py-2 rounded-xl border shadow-xs flex items-center justify-between gap-3 transition-transform active:scale-[0.985]"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div
+                    className="w-8 h-8 rounded-lg flex items-center justify-center text-white shrink-0"
+                    style={{backgroundColor: theme.connected}}
+                  >
+                    <MessageCircle className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                      {t.supportTitle}
+                    </div>
+                    <div dir="ltr" className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400 truncate text-start">
+                      t.me/KhodePICKO
+                    </div>
+                  </div>
+                </div>
+                <ExternalLink className="w-4 h-4 text-slate-400 shrink-0" />
+              </a>
+
+              <a
+                href="https://t.me/PickoGaming"
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => {
+                  if (isNativeAndroid()) {
+                    e.preventDefault();
+                    nativeOpenExternalUrl('https://t.me/PickoGaming');
+                  }
+                }}
+                className="theme-surface w-full min-h-[46px] px-3.5 py-2 rounded-xl border shadow-xs flex items-center justify-between gap-3 transition-transform active:scale-[0.985]"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div
+                    className="w-8 h-8 rounded-lg flex items-center justify-center text-white shrink-0"
+                    style={{backgroundColor: theme.accent}}
+                  >
+                    <Sparkles className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                      {t.freeConfigSubTitle}
+                    </div>
+                    <div dir="ltr" className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400 truncate text-start">
+                      t.me/PickoGaming
+                    </div>
+                  </div>
+                </div>
+                <ExternalLink className="w-4 h-4 text-slate-400 shrink-0" />
+              </a>
+            </div>
+          </div>
         </div>
       </div>
 

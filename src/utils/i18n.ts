@@ -180,6 +180,10 @@ const EN = {
   protocolModalTitle: 'Select Protocol',
   splashSubtitle: 'Preparing encrypted cores & syncing subscriptions...',
   changeBtn: 'Change',
+  creatorLabel: 'Creator:',
+  supportCardHeading: 'Support & Free Configs',
+  supportTitle: 'Support',
+  freeConfigSubTitle: 'Free Configs or Buy Subscription',
 };
 
 const FA: typeof EN = {
@@ -345,6 +349,10 @@ const FA: typeof EN = {
   protocolModalTitle: 'انتخاب پروتکل',
   splashSubtitle: 'در حال آماده‌سازی هسته‌ها و بروزرسانی ساب‌ها...',
   changeBtn: 'تغییر',
+  creatorLabel: 'سازنده:',
+  supportCardHeading: 'پشتیبانی و دریافت کانفیگ رایگان',
+  supportTitle: 'پشتیبانی',
+  freeConfigSubTitle: 'دریافت کانفیگ رایگان یا خرید اشتراک',
 };
 
 const EXTRA_LANGS: Partial<Record<AppLanguage, Partial<typeof EN>>> = {

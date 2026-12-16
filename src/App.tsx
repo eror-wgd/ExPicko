@@ -20,6 +20,7 @@ import {
 import {getLanguageDir, getTranslations} from './utils/i18n.ts';
 import {
   isNativeAndroid,
+  nativeConsumeColdLaunch,
   nativeFetchSubscription,
   nativeGetVpnState,
   nativePing,
@@ -171,7 +172,8 @@ function AppContent() {
     loadWeeklySeconds()
   );
 
-  const [showSplash, setShowSplash] = useState(true);
+  const [coldLaunch] = useState<boolean>(() => nativeConsumeColdLaunch());
+  const [showSplash, setShowSplash] = useState<boolean>(coldLaunch);
   const [splashFading, setSplashFading] = useState(false);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('home');
@@ -405,18 +407,23 @@ function AppContent() {
     ]
   );
 
-  // ExpressVPN Splash screen + auto-update subscriptions on app launch
+  // ExpressVPN Splash screen + auto-update subscriptions ONLY on genuine cold launch (after full close)
   const didAutoUpdateRef = useRef(false);
   useEffect(() => {
     if (didAutoUpdateRef.current) return;
     didAutoUpdateRef.current = true;
+    if (!coldLaunch) {
+      setShowSplash(false);
+      return;
+    }
+
     const autoSubs = subscriptions.filter((s) => s.autoUpdate);
-    const minDelay = new Promise<void>((r) => window.setTimeout(r, 750));
+    const minDelay = new Promise<void>((r) => window.setTimeout(r, 800));
     const syncPromise =
       autoSubs.length > 0
         ? Promise.race([
             Promise.allSettled(autoSubs.map((sub) => refreshSubscription(sub))),
-            new Promise<void>((r) => window.setTimeout(r, 2800)),
+            new Promise<void>((r) => window.setTimeout(r, 6500)),
           ])
         : Promise.resolve();
 
@@ -424,7 +431,27 @@ function AppContent() {
       setSplashFading(true);
       window.setTimeout(() => setShowSplash(false), 320);
     });
-  }, [subscriptions, refreshSubscription]);
+  }, [coldLaunch, subscriptions, refreshSubscription]);
+
+  // Smooth Android Back button handling (close modals -> return to Home -> let MainActivity moveTaskToBack)
+  useEffect(() => {
+    const win = window as Window & {__expickoHandleBack?: () => boolean};
+    win.__expickoHandleBack = () => {
+      if (modalMode) {
+        setModalMode(null);
+        setEditingConfig(null);
+        return true;
+      }
+      if (activeTab !== 'home') {
+        setActiveTab('home');
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      delete win.__expickoHandleBack;
+    };
+  }, [modalMode, activeTab]);
 
   // Direct fast Ping (no Check-Host / no Exit-IP country probing)
   const pingSingleConfig = useCallback(
