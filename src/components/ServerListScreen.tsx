@@ -4,6 +4,7 @@ import {
   ArrowUp,
   ArrowUpDown,
   Check,
+  CheckSquare,
   ChevronDown,
   Download,
   Globe2,
@@ -47,6 +48,8 @@ interface ServerListScreenProps {
   onEditConfig: (cfg: VpnConfig) => void;
   onExportConfig: (cfg: VpnConfig) => void;
   onDeleteConfig: (id: string) => void;
+  onDeleteConfigs: (ids: string[]) => void;
+  onBatchExport: (configs: VpnConfig[]) => void;
   onRefreshSub: (sub: SubscriptionItem) => void;
   onOpenFab: () => void;
 }
@@ -71,6 +74,8 @@ export function ServerListScreen({
   onEditConfig,
   onExportConfig,
   onDeleteConfig,
+  onDeleteConfigs,
+  onBatchExport,
   onRefreshSub,
   onOpenFab,
 }: ServerListScreenProps) {
@@ -79,6 +84,14 @@ export function ServerListScreen({
   const [viewMode, setViewMode] = useState<ServerViewMode>('countries');
   const [topMenuOpen, setTopMenuOpen] = useState(false);
   const [reorderMode, setReorderMode] = useState(false);
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [confirmDeleteCountry, setConfirmDeleteCountry] = useState<{
+    code: string;
+    name: string;
+    flag: string;
+    items: VpnConfig[];
+  } | null>(null);
   const [actionSheetConfig, setActionSheetConfig] = useState<VpnConfig | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
 
@@ -203,8 +216,44 @@ export function ServerListScreen({
     return totalGroupsCount <= 2 || key === selectedGroupKey;
   };
 
+  const toggleSelectId = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectGroup = (items: VpnConfig[]) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      const allSelected = items.length > 0 && items.every((c) => next.has(c.id));
+      for (const item of items) {
+        if (allSelected) next.delete(item.id);
+        else next.add(item.id);
+      }
+      return next;
+    });
+  };
+
+  const toggleSelectAllVisible = () => {
+    setSelectedIds((prev) => {
+      const allSelected =
+        filteredConfigs.length > 0 && filteredConfigs.every((c) => prev.has(c.id));
+      if (allSelected) return new Set();
+      return new Set(filteredConfigs.map((c) => c.id));
+    });
+  };
+
+  const selectedVisibleCount = useMemo(
+    () => configs.filter((c) => selectedIds.has(c.id)).length,
+    [configs, selectedIds]
+  );
+
   const renderConfigRow = (cfg: VpnConfig, keyPrefix: string) => {
     const isSelected = cfg.id === selectedConfigId;
+    const isMultiSelected = selectedIds.has(cfg.id);
     const isConnected = cfg.id === connectedConfigId;
     const isPinging = pingingIds.has(cfg.id);
     const sub = cfg.subscriptionId ? subscriptionMap.get(cfg.subscriptionId) : undefined;
@@ -224,28 +273,44 @@ export function ServerListScreen({
       <div
         key={`${keyPrefix}_${cfg.id}`}
         className="relative flex items-center justify-between gap-2 ps-4 pe-2.5 py-2.5 border-t border-black/5 dark:border-white/6 transition-colors"
-        style={isSelected ? {backgroundColor: 'var(--app-accent-soft)'} : undefined}
+        style={
+          (selectionMode ? isMultiSelected : isSelected)
+            ? {backgroundColor: 'var(--app-accent-soft)'}
+            : undefined
+        }
       >
         <button
           type="button"
-          onClick={() => onSelectConfig(cfg)}
+          onClick={() => (selectionMode ? toggleSelectId(cfg.id) : onSelectConfig(cfg))}
           className="flex-1 min-w-0 min-h-[42px] flex items-center gap-2.5 text-start cursor-pointer active:scale-[0.985] transition-transform duration-150"
         >
-          <span
-            className="w-2.5 h-2.5 rounded-full shrink-0 border-2 transition-colors"
-            style={{
-              backgroundColor: isConnected
-                ? theme.connected
-                : isSelected
-                  ? theme.accent
-                  : 'transparent',
-              borderColor: isConnected
-                ? theme.connected
-                : isSelected
-                  ? theme.accent
-                  : 'rgba(148,163,184,0.6)',
-            }}
-          />
+          {selectionMode ? (
+            <span
+              className="w-5 h-5 rounded-md shrink-0 border-2 flex items-center justify-center transition-colors"
+              style={{
+                backgroundColor: isMultiSelected ? theme.accent : 'transparent',
+                borderColor: isMultiSelected ? theme.accent : 'rgba(148,163,184,0.65)',
+              }}
+            >
+              {isMultiSelected && <Check className="w-3.5 h-3.5 text-white stroke-[3]" />}
+            </span>
+          ) : (
+            <span
+              className="w-2.5 h-2.5 rounded-full shrink-0 border-2 transition-colors"
+              style={{
+                backgroundColor: isConnected
+                  ? theme.connected
+                  : isSelected
+                    ? theme.accent
+                    : 'transparent',
+                borderColor: isConnected
+                  ? theme.connected
+                  : isSelected
+                    ? theme.accent
+                    : 'rgba(148,163,184,0.6)',
+              }}
+            />
+          )}
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5 min-w-0">
               {viewMode === 'subscriptions' && country && (
@@ -295,7 +360,7 @@ export function ServerListScreen({
           </div>
         </button>
 
-        {/* Ping Single + Row More Menu (⋮ -> Portaled Bottom Sheet) */}
+        {/* Ping Single + Row More Menu (hidden in selectionMode) */}
         <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
@@ -322,14 +387,16 @@ export function ServerListScreen({
             )}
           </button>
 
-          <button
-            type="button"
-            onClick={() => setActionSheetConfig(cfg)}
-            aria-label="Actions"
-            className="min-h-[34px] min-w-[34px] rounded-xl flex items-center justify-center text-slate-500 dark:text-slate-400 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
-          >
-            <MoreVertical className="w-4 h-4" />
-          </button>
+          {!selectionMode && (
+            <button
+              type="button"
+              onClick={() => setActionSheetConfig(cfg)}
+              aria-label="Actions"
+              className="min-h-[34px] min-w-[34px] rounded-xl flex items-center justify-center text-slate-500 dark:text-slate-400 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+            >
+              <MoreVertical className="w-4 h-4" />
+            </button>
+          )}
         </div>
       </div>
     );
@@ -342,10 +409,12 @@ export function ServerListScreen({
     subtitle: ReactNode,
     items: VpnConfig[],
     rightExtra?: ReactNode,
-    showGroupPing = true
+    showGroupPing = true,
+    groupExtraAction?: ReactNode
   ) => {
     const open = isExpanded(key);
     const groupIsPinging = items.some((c) => pingingIds.has(c.id));
+    const groupAllSelected = items.length > 0 && items.every((c) => selectedIds.has(c.id));
 
     return (
       <div key={key} className="theme-surface rounded-2xl border overflow-hidden shadow-xs">
@@ -369,7 +438,26 @@ export function ServerListScreen({
           </button>
 
           <div className="flex items-center gap-1 shrink-0">
-            {showGroupPing && !reorderMode && items.length > 0 && (
+            {selectionMode && items.length > 0 && (
+              <button
+                type="button"
+                onClick={() => toggleSelectGroup(items)}
+                aria-label={t.selectAll}
+                className="min-h-[34px] min-w-[34px] rounded-xl flex items-center justify-center hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+              >
+                <span
+                  className="w-5 h-5 rounded-md border-2 flex items-center justify-center transition-colors"
+                  style={{
+                    backgroundColor: groupAllSelected ? theme.accent : 'transparent',
+                    borderColor: groupAllSelected ? theme.accent : 'rgba(148,163,184,0.65)',
+                  }}
+                >
+                  {groupAllSelected && <Check className="w-3.5 h-3.5 text-white stroke-[3]" />}
+                </span>
+              </button>
+            )}
+
+            {!selectionMode && showGroupPing && !reorderMode && items.length > 0 && (
               <button
                 type="button"
                 onClick={() => onPingGroup(items)}
@@ -384,6 +472,8 @@ export function ServerListScreen({
                 <span>{viewMode === 'countries' ? t.pingCountry : t.pingSub}</span>
               </button>
             )}
+
+            {!selectionMode && !reorderMode && groupExtraAction}
 
             {rightExtra || (
               <button
@@ -413,7 +503,7 @@ export function ServerListScreen({
 
   return (
     <div className="relative flex flex-col h-full min-h-0">
-      {/* Clean ExpressVPN Locations Header (No 3-tab bar, no 6-protocol bar) */}
+      {/* Clean ExpressVPN Locations Header */}
       <div className="theme-surface px-4 pt-3.5 pb-3 border-b space-y-2.5 shrink-0 safe-top-pad">
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0">
@@ -421,58 +511,93 @@ export function ServerListScreen({
               {t.navServers}
             </h2>
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              {viewMode === 'countries' ? t.viewByCountries : t.viewBySubscriptions}
-              {protocolFilter !== 'auto' ? ` · ${protocolFilter.toUpperCase()}` : ''}
+              {selectionMode
+                ? `${selectedVisibleCount} ${t.selectedCountLabel}`
+                : `${viewMode === 'countries' ? t.viewByCountries : t.viewBySubscriptions}${
+                    protocolFilter !== 'auto' ? ` · ${protocolFilter.toUpperCase()}` : ''
+                  }`}
             </p>
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            {reorderMode && (
-              <button
-                type="button"
-                onClick={() => setReorderMode(false)}
-                className="min-h-[34px] px-2.5 rounded-xl text-xs font-semibold text-white flex items-center gap-1 active:scale-95 cursor-pointer"
-                style={{backgroundColor: theme.connected}}
-              >
-                <Check className="w-3.5 h-3.5" />
-                <span>{t.doneReordering}</span>
-              </button>
+            {selectionMode ? (
+              <>
+                <button
+                  type="button"
+                  onClick={toggleSelectAllVisible}
+                  disabled={filteredConfigs.length === 0}
+                  className="theme-surface-alt min-h-[34px] px-2.5 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1 active:scale-95 disabled:opacity-45 cursor-pointer"
+                >
+                  <CheckSquare className="w-3.5 h-3.5" style={{color: theme.accent}} />
+                  <span>
+                    {filteredConfigs.length > 0 && filteredConfigs.every((c) => selectedIds.has(c.id))
+                      ? t.deselectAll
+                      : t.selectAll}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectionMode(false);
+                    setSelectedIds(new Set());
+                  }}
+                  className="min-h-[34px] px-2.5 rounded-xl text-xs font-semibold text-white flex items-center gap-1 active:scale-95 cursor-pointer"
+                  style={{backgroundColor: theme.accent}}
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>{t.doneSelecting}</span>
+                </button>
+              </>
+            ) : (
+              <>
+                {reorderMode && (
+                  <button
+                    type="button"
+                    onClick={() => setReorderMode(false)}
+                    className="min-h-[34px] px-2.5 rounded-xl text-xs font-semibold text-white flex items-center gap-1 active:scale-95 cursor-pointer"
+                    style={{backgroundColor: theme.connected}}
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>{t.doneReordering}</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => onPingAll(filteredConfigs)}
+                  disabled={isPingingAll || filteredConfigs.length === 0}
+                  className="theme-surface-alt min-h-[34px] px-2.5 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 active:scale-95 transition-transform disabled:opacity-45 cursor-pointer"
+                >
+                  <Activity
+                    className={`w-3.5 h-3.5 ${isPingingAll ? 'animate-pulse' : ''}`}
+                    style={{color: theme.accent}}
+                  />
+                  <span>{isPingingAll ? t.pinging : t.pingAll}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchOpen(!searchOpen);
+                    if (searchOpen) setSearchQuery('');
+                  }}
+                  aria-label="Search"
+                  className="min-h-[34px] min-w-[34px] rounded-xl flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                >
+                  {searchOpen ? <X className="w-4.5 h-4.5" /> : <Search className="w-4.5 h-4.5" />}
+                </button>
+
+                {/* Top-right ⋮ menu: switch between Countries View & Subscriptions View + Multi-Select + Reorder */}
+                <button
+                  type="button"
+                  onClick={() => setTopMenuOpen(true)}
+                  aria-label="View options"
+                  className="min-h-[34px] min-w-[34px] rounded-xl flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                >
+                  <MoreVertical className="w-4.5 h-4.5" />
+                </button>
+              </>
             )}
-
-            <button
-              type="button"
-              onClick={() => onPingAll(filteredConfigs)}
-              disabled={isPingingAll || filteredConfigs.length === 0}
-              className="theme-surface-alt min-h-[34px] px-2.5 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 active:scale-95 transition-transform disabled:opacity-45 cursor-pointer"
-            >
-              <Activity
-                className={`w-3.5 h-3.5 ${isPingingAll ? 'animate-pulse' : ''}`}
-                style={{color: theme.accent}}
-              />
-              <span>{isPingingAll ? t.pinging : t.pingAll}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setSearchOpen(!searchOpen);
-                if (searchOpen) setSearchQuery('');
-              }}
-              aria-label="Search"
-              className="min-h-[34px] min-w-[34px] rounded-xl flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
-            >
-              {searchOpen ? <X className="w-4.5 h-4.5" /> : <Search className="w-4.5 h-4.5" />}
-            </button>
-
-            {/* Top-right ⋮ menu: switch between Countries View & Subscriptions View + Reorder */}
-            <button
-              type="button"
-              onClick={() => setTopMenuOpen(true)}
-              aria-label="View options"
-              className="min-h-[34px] min-w-[34px] rounded-xl flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
-            >
-              <MoreVertical className="w-4.5 h-4.5" />
-            </button>
           </div>
         </div>
 
@@ -536,13 +661,34 @@ export function ServerListScreen({
                     </div>
                   ) : undefined;
 
+                  const deleteCountryBtn = (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setConfirmDeleteCountry({
+                          code,
+                          name: countryName,
+                          flag: info.flag,
+                          items,
+                        })
+                      }
+                      title={t.delete}
+                      aria-label={t.delete}
+                      className="min-h-[32px] min-w-[32px] rounded-lg flex items-center justify-center text-rose-500/80 hover:text-rose-600 hover:bg-rose-500/10 active:scale-95 transition-transform cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  );
+
                   return renderAnimatedGroup(
                     key,
                     info.flag,
                     countryName,
                     `${items.length} ${lang === 'fa' ? 'سرور' : items.length === 1 ? 'server' : 'servers'}`,
                     items,
-                    rightExtra
+                    rightExtra,
+                    true,
+                    deleteCountryBtn
                   );
                 })}
 
@@ -615,21 +761,63 @@ export function ServerListScreen({
         )}
       </div>
 
-      {/* Bottom-Corner + Button (never overlapping the middle of the list) */}
-      <div className="fixed lg:absolute bottom-20 lg:bottom-6 end-5 z-30 safe-bottom-pad">
-        <button
-          type="button"
-          onClick={onOpenFab}
-          aria-label={t.addConfigTitle}
-          className="w-14 h-14 rounded-2xl text-white shadow-xl flex items-center justify-center transition-transform duration-150 hover:scale-105 active:scale-90 cursor-pointer"
-          style={{
-            backgroundColor: theme.accent,
-            boxShadow: `0 10px 25px -4px ${theme.accent}70`,
-          }}
-        >
-          <Plus className="w-7 h-7 stroke-[2.5]" />
-        </button>
-      </div>
+      {/* Multi-Select Bottom Action Bar */}
+      {selectionMode ? (
+        <div className="fixed lg:absolute bottom-[calc(4.5rem+var(--safe-bottom))] lg:bottom-4 inset-x-3.5 z-35">
+          <div className="theme-surface rounded-2xl border shadow-2xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-slate-700 dark:text-slate-200 px-1 truncate">
+              {selectedVisibleCount} {t.selectedCountLabel}
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={selectedVisibleCount === 0}
+                onClick={() => {
+                  const chosen = configs.filter((c) => selectedIds.has(c.id));
+                  onBatchExport(chosen);
+                }}
+                className="min-h-[38px] px-3.5 rounded-xl text-xs font-semibold text-white flex items-center gap-1.5 disabled:opacity-45 active:scale-95 transition-transform cursor-pointer"
+                style={{backgroundColor: theme.accent}}
+              >
+                <Download className="w-4 h-4" />
+                <span>{t.exportSelected}</span>
+              </button>
+              <button
+                type="button"
+                disabled={selectedVisibleCount === 0}
+                onClick={() => {
+                  const idsToDelete = configs
+                    .filter((c) => selectedIds.has(c.id))
+                    .map((c) => c.id);
+                  onDeleteConfigs(idsToDelete);
+                  setSelectedIds(new Set());
+                  setSelectionMode(false);
+                }}
+                className="min-h-[38px] px-3.5 rounded-xl text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 flex items-center gap-1.5 disabled:opacity-45 active:scale-95 transition-transform cursor-pointer"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>{t.deleteSelected}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        /* Bottom-Corner + Button (never overlapping the middle of the list) */
+        <div className="fixed lg:absolute bottom-20 lg:bottom-6 end-5 z-30 safe-bottom-pad">
+          <button
+            type="button"
+            onClick={onOpenFab}
+            aria-label={t.addConfigTitle}
+            className="w-14 h-14 rounded-2xl text-white shadow-xl flex items-center justify-center transition-transform duration-150 hover:scale-105 active:scale-90 cursor-pointer"
+            style={{
+              backgroundColor: theme.accent,
+              boxShadow: `0 10px 25px -4px ${theme.accent}70`,
+            }}
+          >
+            <Plus className="w-7 h-7 stroke-[2.5]" />
+          </button>
+        </div>
+      )}
 
       {/* Top-Right ⋮ View Switcher Sheet (Portaled to body) */}
       {topMenuOpen &&
@@ -678,6 +866,24 @@ export function ServerListScreen({
                 )}
               </button>
 
+              {configs.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReorderMode(false);
+                    setSelectionMode(true);
+                    setSelectedIds(new Set());
+                    setTopMenuOpen(false);
+                  }}
+                  className="w-full min-h-[48px] px-4 rounded-2xl flex items-center justify-between text-sm font-semibold text-slate-900 dark:text-slate-100 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                >
+                  <span className="flex items-center gap-3">
+                    <CheckSquare className="w-4.5 h-4.5" style={{color: theme.accent}} />
+                    <span>{t.selectConfigs}</span>
+                  </span>
+                </button>
+              )}
+
               {viewMode === 'countries' && countryGroups.length > 1 && (
                 <button
                   type="button"
@@ -693,6 +899,59 @@ export function ServerListScreen({
                   </span>
                 </button>
               )}
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* Direct Country Delete Confirmation Sheet (Portaled to body) */}
+      {confirmDeleteCountry &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/55 p-0 sm:p-4"
+            onClick={() => setConfirmDeleteCountry(null)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="animate-modal-pop theme-surface w-full sm:max-w-sm rounded-t-3xl sm:rounded-3xl border shadow-2xl overflow-hidden p-5 space-y-4 safe-bottom-pad"
+            >
+              <div className="sm:hidden w-10 h-1.5 bg-slate-300 dark:bg-slate-600 rounded-full mx-auto -mt-1" />
+              <div className="flex items-center gap-3">
+                <span className="theme-surface-alt w-11 h-9 rounded-xl flex items-center justify-center text-2xl shrink-0">
+                  {confirmDeleteCountry.flag}
+                </span>
+                <div className="min-w-0">
+                  <div className="font-display font-bold text-base text-slate-900 dark:text-slate-100 truncate">
+                    {t.deleteCountryConfirmTitle}
+                  </div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400">
+                    {confirmDeleteCountry.name} ({confirmDeleteCountry.items.length})
+                  </div>
+                </div>
+              </div>
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                {t.deleteCountryConfirmDesc}
+              </p>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteCountry(null)}
+                  className="min-h-[42px] px-4 rounded-xl text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                >
+                  {t.cancel}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const ids = confirmDeleteCountry.items.map((c) => c.id);
+                    setConfirmDeleteCountry(null);
+                    onDeleteConfigs(ids);
+                  }}
+                  className="min-h-[42px] px-5 rounded-xl text-sm font-semibold text-white bg-rose-600 hover:bg-rose-700 cursor-pointer"
+                >
+                  {t.delete}
+                </button>
+              </div>
             </div>
           </div>,
           document.body

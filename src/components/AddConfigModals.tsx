@@ -13,6 +13,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
+import JSZip from 'jszip';
 import {useEffect, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
 import type {VpnConfig, WireGuardPeer} from '../types/vpn.ts';
@@ -45,7 +46,8 @@ export type ModalMode =
   | 'manual_dns'
   | 'manual_doh'
   | 'edit_config'
-  | 'export_config';
+  | 'export_config'
+  | 'batch_export';
 
 interface AddConfigModalsProps {
   t: TranslationDict;
@@ -53,6 +55,7 @@ interface AddConfigModalsProps {
   theme: ThemePalette;
   mode: ModalMode;
   editingConfig: VpnConfig | null;
+  batchExportConfigs?: VpnConfig[];
   pendingDohUrl: string;
   pendingSubUrl: string;
   onClose: () => void;
@@ -71,6 +74,7 @@ export function AddConfigModals({
   theme,
   mode,
   editingConfig,
+  batchExportConfigs = [],
   pendingDohUrl,
   pendingSubUrl,
   onClose,
@@ -273,7 +277,55 @@ export function AddConfigModals({
     let hadMissingCountry = false;
     const batchConfigs: VpnConfig[] = [];
 
+    const ignoredBinaryExt = /\.(png|jpe?g|gif|webp|bmp|ico|pdf|apk|exe|dll|so|bin|mp3|mp4|wav|ogg|woff2?|ttf|otf|zip)$/i;
+
     for (const file of Array.from(files)) {
+      const lowerName = file.name.toLowerCase();
+      const isZip =
+        lowerName.endsWith('.zip') ||
+        file.type === 'application/zip' ||
+        file.type === 'application/x-zip-compressed';
+
+      if (isZip) {
+        try {
+          const buf = await file.arrayBuffer();
+          const zip = await JSZip.loadAsync(buf);
+          let zipHadAnyValid = false;
+          for (const entry of Object.values(zip.files)) {
+            if (entry.dir) continue;
+            if (entry.name.startsWith('__MACOSX/')) continue;
+            const baseName = entry.name.split('/').pop() || entry.name;
+            if (!baseName || baseName.startsWith('.') || ignoredBinaryExt.test(baseName)) {
+              continue;
+            }
+            try {
+              const entryText = await entry.async('string');
+              if (!entryText.trim()) continue;
+              const parsed = autoParseClipboardOrFile(entryText, baseName);
+              if (parsed.ok && parsed.configs.length > 0) {
+                // Inside ZIP archives, accept strictly valid WireGuard and DNS configs
+                const validZipConfigs = parsed.configs.filter(
+                  (c) => c.category === 'wireguard' || c.category === 'dns'
+                );
+                if (validZipConfigs.length > 0) {
+                  batchConfigs.push(...validZipConfigs);
+                  addedCount += validZipConfigs.length;
+                  zipHadAnyValid = true;
+                }
+              }
+            } catch {
+              // Skip invalid or non-UTF8 zip entries cleanly
+            }
+          }
+          if (!zipHadAnyValid) {
+            hadError = true;
+          }
+        } catch {
+          hadError = true;
+        }
+        continue;
+      }
+
       const content = await file.text();
       const result = autoParseClipboardOrFile(content, file.name);
       if (!result.ok) {
@@ -291,15 +343,10 @@ export function AddConfigModals({
       onAddConfigs(batchConfigs);
       onShowToast(`${t.importSuccess} (${addedCount})`);
       onClose();
-    }
-    if (batchConfigs.length === 0) {
-      if (hadMissingCountry) {
-        onShowToast(t.missingCountryError, true);
-      } else if (hadError) {
-        onShowToast(t.invalidFormat, true);
-      }
-    } else if (hadError || hadMissingCountry) {
-      onShowToast(hadMissingCountry ? t.missingCountryError : t.invalidFormat, true);
+    } else if (hadMissingCountry) {
+      onShowToast(t.missingCountryError, true);
+    } else if (hadError) {
+      onShowToast(t.invalidFormat, true);
     }
   };
 
@@ -548,7 +595,7 @@ export function AddConfigModals({
         ref={fileInputRef}
         type="file"
         multiple
-        accept=".conf,.txt,.json"
+        accept=".conf,.txt,.json,.zip,application/zip,application/x-zip-compressed"
         className="hidden"
         onChange={(e) => {
           handleFilesSelected(e.target.files);
@@ -570,6 +617,7 @@ export function AddConfigModals({
             {mode === 'manual_doh' && t.createDoh}
             {mode === 'edit_config' && `${t.edit}: ${editingConfig?.name || ''}`}
             {mode === 'export_config' && `${t.export}: ${editingConfig?.name || ''}`}
+            {mode === 'batch_export' && `${t.exportSelected} (${batchExportConfigs.filter((c) => !c.secret).length})`}
           </h3>
           <button
             type="button"
@@ -1337,6 +1385,63 @@ export function AddConfigModals({
               </div>
             </div>
           )}
+
+          {mode === 'batch_export' && (() => {
+            const exportable = batchExportConfigs.filter((c) => !c.secret);
+            const hasSkippedSecret = exportable.length < batchExportConfigs.length;
+            const combinedText = exportable.map((c) => c.rawContent.trim()).join('\n\n');
+            return (
+              <div className="space-y-4">
+                {hasSkippedSecret && (
+                  <div className="px-3.5 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-700 dark:text-amber-300">
+                    {t.batchExportPartialNote}
+                  </div>
+                )}
+                <pre
+                  dir="ltr"
+                  className="w-full max-h-64 overflow-auto rounded-xl border border-black/10 dark:border-white/10 bg-black/[0.03] dark:bg-black/30 p-3.5 font-mono-num text-xs text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-all"
+                >
+                  {combinedText}
+                </pre>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => copyText(combinedText, 'batch_export')}
+                    className="min-h-[44px] px-4 rounded-xl border border-black/15 dark:border-white/15 text-sm font-medium text-slate-800 dark:text-slate-100 flex items-center gap-2 cursor-pointer"
+                  >
+                    {copiedField === 'batch_export' ? (
+                      <Check className="w-4 h-4 text-emerald-500" />
+                    ) : (
+                      <Copy className="w-4 h-4" />
+                    )}
+                    {copiedField === 'batch_export' ? t.copied : t.copyConfig}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const fileName = `ExPickoVPN_export_${exportable.length}.txt`;
+                      if (isNativeAndroid()) {
+                        nativeExportFile(fileName, combinedText);
+                        return;
+                      }
+                      const blob = new Blob([combinedText], {type: 'text/plain;charset=utf-8'});
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = fileName;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    }}
+                    className="min-h-[44px] px-4 rounded-xl text-sm font-semibold text-white flex items-center gap-2 cursor-pointer"
+                    style={{backgroundColor: theme.accent}}
+                  >
+                    <Download className="w-4 h-4" />
+                    {t.exportFile}
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
         </div>
       </div>
     </div>,

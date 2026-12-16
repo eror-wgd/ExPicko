@@ -871,39 +871,56 @@ export function parseSubscriptionPayload(
   };
 }
 
+function extractTopLevelJsonSpans(
+  text: string
+): Array<{start: number; end: number; slice: string}> {
+  const spans: Array<{start: number; end: number; slice: string}> = [];
+  let depth = 0;
+  let startIdx = -1;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+
+    if (ch === '{') {
+      if (depth === 0) startIdx = i;
+      depth++;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth--;
+        if (depth === 0 && startIdx >= 0) {
+          spans.push({start: startIdx, end: i + 1, slice: text.slice(startIdx, i + 1)});
+          startIdx = -1;
+        }
+      }
+    }
+  }
+  return spans;
+}
+
 export function autoParseClipboardOrFile(rawInput: string, fileName?: string): ParseResult {
   const trimmed = rawInput.trim();
   if (!trimmed) return {ok: false, error: 'INVALID_FORMAT'};
 
   const cleanFileName = fileName ? fileName.replace(/\.[^/.]+$/, '') : undefined;
 
-  // 1. WireGuard (.conf or contains [Interface] / [Peer])
-  if (
-    /\[Interface\]/i.test(trimmed) ||
-    /\[Peer\]/i.test(trimmed) ||
-    (fileName && fileName.toLowerCase().endsWith('.conf'))
-  ) {
-    return parseWireGuardText(trimmed, cleanFileName);
-  }
-
-  // 2. DNS Changer (.txt or Primary: / Secondary: fields)
-  if (
-    /^(?:Primary|Secondary|PrimaryIPV6|SecondaryIPV6)\s*:/im.test(trimmed) ||
-    (fileName &&
-      fileName.toLowerCase().endsWith('.txt') &&
-      !trimmed.includes('vless://') &&
-      !trimmed.includes('vmess://') &&
-      !trimmed.includes('trojan://'))
-  ) {
-    return parseDnsText(trimmed, cleanFileName);
-  }
-
-  // 3. JSON & Gaming
-  if (trimmed.startsWith('{') || (fileName && fileName.toLowerCase().endsWith('.json'))) {
-    return parseJsonConfigText(trimmed, cleanFileName);
-  }
-
-  // 4. Single HTTP/HTTPS URL -> DoH or Subscription
+  // 1. Single HTTP/HTTPS URL -> DoH or Subscription
   if (/^https?:\/\/\S+$/i.test(trimmed) && !trimmed.includes('\n')) {
     if (looksLikeDohUrl(trimmed)) {
       return {ok: true, configs: [], needsDohName: {dohUrl: trimmed}};
@@ -911,45 +928,247 @@ export function autoParseClipboardOrFile(rawInput: string, fileName?: string): P
     return {ok: true, configs: [], needsSubscriptionName: {url: trimmed}};
   }
 
-  // 5. V2Ray URIs (single or multi-line or base64 bundle)
-  let textToScan = trimmed;
-  if (
-    !trimmed.includes('vless://') &&
-    !trimmed.includes('vmess://') &&
-    !trimmed.includes('trojan://')
-  ) {
-    const decoded = safeDecodeBase64(trimmed);
-    if (decoded && (decoded.includes('vless://') || decoded.includes('vmess://') || decoded.includes('trojan://'))) {
-      textToScan = decoded;
+  // 2. Single JSON Array of Xray configs
+  if (trimmed.startsWith('[') && !/^\[(?:Interface|Peer)\]/i.test(trimmed)) {
+    try {
+      const arr = JSON.parse(trimmed);
+      if (Array.isArray(arr)) {
+        const arrConfigs: VpnConfig[] = [];
+        let missingCountry = 0;
+        for (const item of arr) {
+          if (!item || typeof item !== 'object') continue;
+          const res = parseJsonConfigText(JSON.stringify(item), cleanFileName);
+          if (res.ok && res.configs.length > 0) {
+            arrConfigs.push(...res.configs);
+          } else if (!res.ok && res.error === 'MISSING_COUNTRY') {
+            missingCountry++;
+          }
+        }
+        if (arrConfigs.length > 0) {
+          return {ok: true, configs: arrConfigs, skippedNoCountry: missingCountry};
+        }
+        if (missingCountry > 0) {
+          return {ok: false, error: 'MISSING_COUNTRY'};
+        }
+      }
+    } catch {
+      // Not a pure JSON array; fall through to multi-block scanner
     }
   }
 
-  const lines = textToScan.split(/\r?\n/);
-  const v2Configs: VpnConfig[] = [];
-  let sawValidSyntax = false;
+  const configs: VpnConfig[] = [];
   let skippedNoCountry = 0;
+  let sawInvalidOrSkipped = false;
 
-  for (const line of lines) {
-    const cfg = parseV2rayUri(line.trim());
-    if (!cfg) continue;
-    sawValidSyntax = true;
-    if (isSubscriptionInfoConfig(cfg.name, cfg.host)) {
-      continue;
-    }
-    if (cfg.countryCode === 'ZZ') {
+  // 3. Extract any standalone or concatenated Xray JSON {...} objects
+  const jsonSpans = extractTopLevelJsonSpans(trimmed);
+  const consumedSpans: Array<{start: number; end: number}> = [];
+
+  for (const span of jsonSpans) {
+    const useName = jsonSpans.length === 1 && span.slice.length >= trimmed.length - 4 ? cleanFileName : undefined;
+    const res = parseJsonConfigText(span.slice, useName);
+    if (res.ok && res.configs.length > 0) {
+      configs.push(...res.configs);
+      consumedSpans.push({start: span.start, end: span.end});
+    } else if (!res.ok && res.error === 'MISSING_COUNTRY') {
       skippedNoCountry++;
-      continue;
+      consumedSpans.push({start: span.start, end: span.end});
     }
-    v2Configs.push(cfg);
   }
 
-  if (v2Configs.length > 0) {
-    return {ok: true, configs: v2Configs, skippedNoCountry};
+  let remainingText = trimmed;
+  if (consumedSpans.length > 0) {
+    const parts: string[] = [];
+    let cursor = 0;
+    for (const cs of consumedSpans) {
+      if (cs.start > cursor) parts.push(trimmed.slice(cursor, cs.start));
+      parts.push('\n');
+      cursor = cs.end;
+    }
+    if (cursor < trimmed.length) parts.push(trimmed.slice(cursor));
+    remainingText = parts.join('');
   }
-  if (sawValidSyntax && skippedNoCountry > 0) {
+
+  // 4. Multi-block scanner for WireGuard, DNS, and V2Ray URIs in sequence
+  type ActiveBlock = {kind: 'wg' | 'dns'; lines: string[]} | null;
+  let activeBlock: ActiveBlock = null;
+  let pendingHeaders: string[] = [];
+  let blockCount = 0;
+
+  const isSingleFileBody = Boolean(cleanFileName) && configs.length === 0;
+
+  const flushActiveBlock = () => {
+    if (!activeBlock) return;
+    const blockText = activeBlock.lines.join('\n').trim();
+    const useName = isSingleFileBody && blockCount === 0 && activeBlock.lines.length === remainingText.split(/\r?\n/).length
+      ? cleanFileName
+      : undefined;
+    blockCount++;
+    if (activeBlock.kind === 'wg') {
+      const res = parseWireGuardText(blockText, useName);
+      if (res.ok && res.configs.length > 0) {
+        configs.push(...res.configs);
+      } else {
+        sawInvalidOrSkipped = true;
+      }
+    } else {
+      const res = parseDnsText(blockText, useName);
+      if (res.ok && res.configs.length > 0) {
+        configs.push(...res.configs);
+      } else {
+        sawInvalidOrSkipped = true;
+      }
+    }
+    activeBlock = null;
+  };
+
+  const lines = remainingText.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      if (activeBlock) activeBlock.lines.push(rawLine);
+      continue;
+    }
+
+    // V2Ray URI
+    if (line.startsWith('vless://') || line.startsWith('vmess://') || line.startsWith('trojan://')) {
+      flushActiveBlock();
+      pendingHeaders = [];
+      const cfg = parseV2rayUri(line);
+      if (cfg) {
+        if (isSubscriptionInfoConfig(cfg.name, cfg.host)) {
+          continue;
+        }
+        if (cfg.countryCode === 'ZZ') {
+          skippedNoCountry++;
+          continue;
+        }
+        configs.push(cfg);
+      } else {
+        sawInvalidOrSkipped = true;
+      }
+      continue;
+    }
+
+    // Comment / metadata header line (#countery:, #Secret:, #name:, etc.)
+    if (line.startsWith('#')) {
+      const hasBodyLines =
+        activeBlock !== null &&
+        activeBlock.lines.some((l) => /^(\[Interface\]|Primary\s*:)/i.test(l.trim()));
+      const isCountryHdr = /^#\s*(?:countery|country)\s*[:=]/i.test(line);
+      const isSecretHdr = /^#\s*secret\s*[:=]/i.test(line);
+      const isNameHdr = /^#\s*name\s*[:=]/i.test(line);
+      const startsNewConfigHeader =
+        isCountryHdr ||
+        (hasBodyLines && (isSecretHdr || isNameHdr)) ||
+        (isSecretHdr &&
+          activeBlock !== null &&
+          activeBlock.lines.some((l) => /^#\s*secret\s*[:=]/i.test(l.trim()))) ||
+        (isNameHdr &&
+          activeBlock !== null &&
+          activeBlock.lines.some((l) => /^#\s*name\s*[:=]/i.test(l.trim())));
+
+      if (startsNewConfigHeader && activeBlock) {
+        flushActiveBlock();
+        pendingHeaders = [rawLine];
+      } else if (activeBlock) {
+        activeBlock.lines.push(rawLine);
+      } else {
+        pendingHeaders.push(rawLine);
+      }
+      continue;
+    }
+
+    // WireGuard [Interface]
+    if (/^\[Interface\]$/i.test(line)) {
+      if (activeBlock) {
+        flushActiveBlock();
+      }
+      activeBlock = {kind: 'wg', lines: [...pendingHeaders, rawLine]};
+      pendingHeaders = [];
+      continue;
+    }
+
+    // WireGuard [Peer] or key = value inside WireGuard block
+    if (/^\[Peer\]$/i.test(line)) {
+      if (activeBlock && activeBlock.kind === 'wg') {
+        activeBlock.lines.push(rawLine);
+      } else {
+        flushActiveBlock();
+        activeBlock = {kind: 'wg', lines: [...pendingHeaders, rawLine]};
+        pendingHeaders = [];
+      }
+      continue;
+    }
+
+    // DNS Primary: starts a new DNS block
+    if (/^Primary\s*:/i.test(line)) {
+      if (activeBlock) {
+        flushActiveBlock();
+      }
+      activeBlock = {kind: 'dns', lines: [...pendingHeaders, rawLine]};
+      pendingHeaders = [];
+      continue;
+    }
+
+    // DNS Secondary / IPv6 fields
+    if (/^(?:Secondary|PrimaryIPV6|SecondaryIPV6)\s*:/i.test(line)) {
+      if (activeBlock && activeBlock.kind === 'dns') {
+        activeBlock.lines.push(rawLine);
+      } else {
+        flushActiveBlock();
+        activeBlock = {kind: 'dns', lines: [...pendingHeaders, rawLine]};
+        pendingHeaders = [];
+      }
+      continue;
+    }
+
+    // Key = Value inside an active WireGuard block
+    if (activeBlock && activeBlock.kind === 'wg' && /^[A-Za-z0-9_]+\s*=/.test(line)) {
+      activeBlock.lines.push(rawLine);
+      continue;
+    }
+
+    // Anything else ends any active block cleanly
+    flushActiveBlock();
+    pendingHeaders = [];
+  }
+  flushActiveBlock();
+
+  // If a single WG or DNS file came with filename and zero custom #name:, preserve filename for single imported config
+  if (cleanFileName && configs.length === 1 && (configs[0].category === 'wireguard' || configs[0].category === 'dns')) {
+    const hasExplicitName = /#\s*name\s*[:=]/i.test(trimmed);
+    if (!hasExplicitName) {
+      configs[0].name = cleanFileName;
+    }
+  }
+
+  // 5. Fallback: base64-encoded V2Ray bundle
+  if (configs.length === 0 && !sawInvalidOrSkipped && skippedNoCountry === 0) {
+    const decoded = safeDecodeBase64(trimmed);
+    if (
+      decoded &&
+      (decoded.includes('vless://') || decoded.includes('vmess://') || decoded.includes('trojan://'))
+    ) {
+      for (const line of decoded.split(/\r?\n/)) {
+        const cfg = parseV2rayUri(line.trim());
+        if (!cfg) continue;
+        if (isSubscriptionInfoConfig(cfg.name, cfg.host)) continue;
+        if (cfg.countryCode === 'ZZ') {
+          skippedNoCountry++;
+          continue;
+        }
+        configs.push(cfg);
+      }
+    }
+  }
+
+  if (configs.length > 0) {
+    return {ok: true, configs, skippedNoCountry};
+  }
+  if (skippedNoCountry > 0) {
     return {ok: false, error: 'MISSING_COUNTRY'};
   }
-
   return {ok: false, error: 'INVALID_FORMAT'};
 }
 

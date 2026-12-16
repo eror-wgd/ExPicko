@@ -660,16 +660,41 @@ class ExPickoVpnService : VpnService() {
         wgFallback: Boolean,
         isSecret: Boolean
     ) {
+        // Verify reachability BEFORE opening Android TUN so unreachable DNS/DoH never triggers ERR_NETWORK_CHANGED
+        if (!wgFallback) {
+            val reachable = if (mode == "DOH") {
+                NetworkProbe.probeDohReachable(dohUrl)
+            } else {
+                NetworkProbe.probeDnsReachable(dnsServers)
+            }
+            if (!reachable) {
+                throw IllegalStateException(
+                    if (mode == "DOH") "DoH server unreachable"
+                    else "DNS server unreachable"
+                )
+            }
+        }
+
+        val hasIpv6Dns = dnsServers.any { it.first.contains(':') }
         val builder = Builder()
             .setSession(name)
             .setMtu(1500)
-            .addAddress("10.10.14.1", 24)
+            .addAddress("10.10.14.1", 32)
             .addRoute("10.10.14.2", 32)
             .addDnsServer("10.10.14.2")
-            .addAddress("fd00:10:10::1", 64)
-            .addRoute("fd00:10:10::2", 128)
-            .addDnsServer("fd00:10:10::2")
             .addDisallowedApplication(packageName)
+
+        if (hasIpv6Dns) {
+            builder
+                .addAddress("fd00:10:10::1", 128)
+                .addRoute("fd00:10:10::2", 128)
+                .addDnsServer("fd00:10:10::2")
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setMetered(false)
+        }
+        builder.setUnderlyingNetworks(null)
 
         val pfd = establishTunWithRetry(builder, "Failed to establish DNS TUN")
         tunPfd = pfd
@@ -683,13 +708,7 @@ class ExPickoVpnService : VpnService() {
         )
         dnsLoop = loop
 
-        val probeOk = loop.probeConnection()
-        if (!probeOk && !wgFallback) {
-            throw IllegalStateException(
-                if (mode == "DOH") "DoH server unreachable"
-                else "DNS server unreachable"
-            )
-        }
+        // Start reading & answering TUN DNS packets IMMEDIATELY (0ms gap after establish)
         loop.start()
 
         val activeDnsLabel = if (isSecret) {

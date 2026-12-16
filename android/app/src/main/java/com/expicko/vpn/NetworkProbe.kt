@@ -198,6 +198,15 @@ object NetworkProbe {
         return out.toString()
     }
 
+    fun probeDnsReachable(endpoints: List<Pair<String, Int>>): Boolean {
+        return pingDnsEndpointsParallel(endpoints, 2200L) != null
+    }
+
+    fun probeDohReachable(dohUrl: String?): Boolean {
+        if (dohUrl.isNullOrBlank()) return false
+        return pingDoh(dohUrl) != null
+    }
+
     private fun pingDnsEndpointsParallel(endpoints: List<Pair<String, Int>>, timeoutMs: Long): Long? {
         if (endpoints.isEmpty()) return null
         val latencies = Collections.synchronizedList(mutableListOf<Long>())

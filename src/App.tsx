@@ -181,6 +181,7 @@ function AppContent() {
 
   const [modalMode, setModalMode] = useState<ModalMode>(null);
   const [editingConfig, setEditingConfig] = useState<VpnConfig | null>(null);
+  const [batchExportConfigs, setBatchExportConfigs] = useState<VpnConfig[]>([]);
   const [pendingDohUrl, setPendingDohUrl] = useState('');
   const [pendingSubUrl, setPendingSubUrl] = useState('');
 
@@ -785,24 +786,48 @@ function AppContent() {
     setActiveTab('home');
   };
 
+  const handleDeleteConfigs = useCallback(
+    (ids: string[]) => {
+      if (ids.length === 0) return;
+      const idSet = new Set(ids);
+      setConfigs((prev) => prev.filter((c) => !idSet.has(c.id)));
+      if (selectedConfigId && idSet.has(selectedConfigId)) setSelectedConfigId(null);
+      if (connection.configId && idSet.has(connection.configId)) {
+        if (isNativeAndroid()) nativeStopVpn();
+        setConnection({
+          status: 'disconnected',
+          configId: null,
+          connectedAt: null,
+          wgFallbackToDns: false,
+          activeDnsUsed: null,
+          rxBytes: 0,
+          txBytes: 0,
+          rxSpeedBps: 0,
+          txSpeedBps: 0,
+        });
+      }
+      showToast(`${t.deletedToast} (${ids.length})`);
+    },
+    [selectedConfigId, connection.configId, showToast, t.deletedToast]
+  );
+
   const handleDeleteConfig = (id: string) => {
-    setConfigs((prev) => prev.filter((c) => c.id !== id));
-    if (selectedConfigId === id) setSelectedConfigId(null);
-    if (connection.configId === id) {
-      if (isNativeAndroid()) nativeStopVpn();
-      setConnection({
-        status: 'disconnected',
-        configId: null,
-        connectedAt: null,
-        wgFallbackToDns: false,
-        activeDnsUsed: null,
-        rxBytes: 0,
-        txBytes: 0,
-        rxSpeedBps: 0,
-        txSpeedBps: 0,
-      });
-    }
+    handleDeleteConfigs([id]);
   };
+
+  const handleBatchExport = useCallback(
+    (targetConfigs: VpnConfig[]) => {
+      if (targetConfigs.length === 0) return;
+      const exportable = targetConfigs.filter((c) => !c.secret);
+      if (exportable.length === 0) {
+        showToast(t.batchExportNoNonSecret, true);
+        return;
+      }
+      setBatchExportConfigs(targetConfigs);
+      setModalMode('batch_export');
+    },
+    [showToast, t.batchExportNoNonSecret]
+  );
 
   return (
     <div
@@ -962,6 +987,8 @@ function AppContent() {
                 setModalMode('export_config');
               }}
               onDeleteConfig={handleDeleteConfig}
+              onDeleteConfigs={handleDeleteConfigs}
+              onBatchExport={handleBatchExport}
               onRefreshSub={refreshSubscription}
               onOpenFab={() => setModalMode('fab_menu')}
             />
@@ -1081,11 +1108,13 @@ function AppContent() {
         theme={theme}
         mode={modalMode}
         editingConfig={editingConfig}
+        batchExportConfigs={batchExportConfigs}
         pendingDohUrl={pendingDohUrl}
         pendingSubUrl={pendingSubUrl}
         onClose={() => {
           setModalMode(null);
           setEditingConfig(null);
+          setBatchExportConfigs([]);
         }}
         onSetMode={setModalMode}
         onAddConfigs={handleAddConfigs}
