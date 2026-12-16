@@ -120,8 +120,12 @@ export function serializeDnsConfig(countryCode: string, secret: boolean, dns: Dn
   return lines.join('\n');
 }
 
+function stripInvisibleFormatting(s: string): string {
+  return s.replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g, '').replace(/\u00A0/g, ' ');
+}
+
 function extractMandatoryHashHeaders(text: string): {countryCode: string; secret: boolean} | null {
-  const lines = text.split(/\r?\n/);
+  const lines = stripInvisibleFormatting(text).split(/\r?\n/);
   let countryRaw: string | null = null;
   let secretRaw: string | null = null;
 
@@ -915,7 +919,7 @@ function extractTopLevelJsonSpans(
 }
 
 export function autoParseClipboardOrFile(rawInput: string, fileName?: string): ParseResult {
-  const trimmed = rawInput.trim();
+  const trimmed = stripInvisibleFormatting(rawInput).trim();
   if (!trimmed) return {ok: false, error: 'INVALID_FORMAT'};
 
   const cleanFileName = fileName ? fileName.replace(/\.[^/.]+$/, '') : undefined;
@@ -952,15 +956,30 @@ export function autoParseClipboardOrFile(rawInput: string, fileName?: string): P
         }
       }
     } catch {
-      // Not a pure JSON array; fall through to multi-block scanner
+      // Not a pure JSON array; fall through
     }
+  }
+
+  // 3. Direct fast-paths for single config inputs (preserves 100% legacy single-config compatibility)
+  const hasV2rayUris = /(?:vless|vmess|trojan):\/\//i.test(trimmed);
+  const wgInterfaceMatches = trimmed.match(/^\s*\[Interface\]\s*$/gim) || [];
+  const dnsPrimaryMatches = trimmed.match(/^\s*Primary\s*:/gim) || [];
+
+  if (wgInterfaceMatches.length === 1 && dnsPrimaryMatches.length === 0 && !hasV2rayUris) {
+    const wgRes = parseWireGuardText(trimmed, cleanFileName);
+    if (wgRes.ok) return wgRes;
+  }
+
+  if (dnsPrimaryMatches.length === 1 && wgInterfaceMatches.length === 0 && !hasV2rayUris) {
+    const dnsRes = parseDnsText(trimmed, cleanFileName);
+    if (dnsRes.ok) return dnsRes;
   }
 
   const configs: VpnConfig[] = [];
   let skippedNoCountry = 0;
   let sawInvalidOrSkipped = false;
 
-  // 3. Extract any standalone or concatenated Xray JSON {...} objects
+  // 4. Extract any standalone or concatenated Xray JSON {...} objects
   const jsonSpans = extractTopLevelJsonSpans(trimmed);
   const consumedSpans: Array<{start: number; end: number}> = [];
 
@@ -989,7 +1008,7 @@ export function autoParseClipboardOrFile(rawInput: string, fileName?: string): P
     remainingText = parts.join('');
   }
 
-  // 4. Multi-block scanner for WireGuard, DNS, and V2Ray URIs in sequence
+  // 5. Multi-block scanner for WireGuard, DNS, and V2Ray URIs in sequence
   type ActiveBlock = {kind: 'wg' | 'dns'; lines: string[]} | null;
   let activeBlock: ActiveBlock = null;
   let pendingHeaders: string[] = [];
@@ -1000,9 +1019,7 @@ export function autoParseClipboardOrFile(rawInput: string, fileName?: string): P
   const flushActiveBlock = () => {
     if (!activeBlock) return;
     const blockText = activeBlock.lines.join('\n').trim();
-    const useName = isSingleFileBody && blockCount === 0 && activeBlock.lines.length === remainingText.split(/\r?\n/).length
-      ? cleanFileName
-      : undefined;
+    const useName = isSingleFileBody && blockCount === 0 ? cleanFileName : undefined;
     blockCount++;
     if (activeBlock.kind === 'wg') {
       const res = parseWireGuardText(blockText, useName);
@@ -1050,25 +1067,39 @@ export function autoParseClipboardOrFile(rawInput: string, fileName?: string): P
       continue;
     }
 
+    // Semicolon INI comment
+    if (line.startsWith(';')) {
+      if (activeBlock) activeBlock.lines.push(rawLine);
+      else pendingHeaders.push(rawLine);
+      continue;
+    }
+
     // Comment / metadata header line (#countery:, #Secret:, #name:, etc.)
     if (line.startsWith('#')) {
-      const hasBodyLines =
-        activeBlock !== null &&
-        activeBlock.lines.some((l) => /^(\[Interface\]|Primary\s*:)/i.test(l.trim()));
       const isCountryHdr = /^#\s*(?:countery|country)\s*[:=]/i.test(line);
       const isSecretHdr = /^#\s*secret\s*[:=]/i.test(line);
       const isNameHdr = /^#\s*name\s*[:=]/i.test(line);
-      const startsNewConfigHeader =
-        isCountryHdr ||
-        (hasBodyLines && (isSecretHdr || isNameHdr)) ||
-        (isSecretHdr &&
-          activeBlock !== null &&
-          activeBlock.lines.some((l) => /^#\s*secret\s*[:=]/i.test(l.trim()))) ||
-        (isNameHdr &&
-          activeBlock !== null &&
-          activeBlock.lines.some((l) => /^#\s*name\s*[:=]/i.test(l.trim())));
+      const activeHasCountry =
+        activeBlock !== null &&
+        activeBlock.lines.some((l) => /^#\s*(?:countery|country)\s*[:=]/i.test(l.trim()));
+      const activeHasSecret =
+        activeBlock !== null &&
+        activeBlock.lines.some((l) => /^#\s*secret\s*[:=]/i.test(l.trim()));
+      const activeHasName =
+        activeBlock !== null &&
+        activeBlock.lines.some((l) => /^#\s*name\s*[:=]/i.test(l.trim()));
+      const activeHasBody =
+        activeBlock !== null &&
+        activeBlock.lines.some((l) => /^(\[Interface\]|Primary\s*:)/i.test(l.trim()));
 
-      if (startsNewConfigHeader && activeBlock) {
+      // Only flush an open block if the header would conflict with an already-seen header on that block
+      const startsNewConfigHeader =
+        activeBlock !== null &&
+        ((isCountryHdr && activeHasCountry) ||
+          (isSecretHdr && activeHasSecret) ||
+          (isNameHdr && (activeHasName || (activeHasBody && activeHasCountry && activeHasSecret))));
+
+      if (startsNewConfigHeader) {
         flushActiveBlock();
         pendingHeaders = [rawLine];
       } else if (activeBlock) {
@@ -1089,7 +1120,7 @@ export function autoParseClipboardOrFile(rawInput: string, fileName?: string): P
       continue;
     }
 
-    // WireGuard [Peer] or key = value inside WireGuard block
+    // WireGuard [Peer]
     if (/^\[Peer\]$/i.test(line)) {
       if (activeBlock && activeBlock.kind === 'wg') {
         activeBlock.lines.push(rawLine);
@@ -1124,14 +1155,15 @@ export function autoParseClipboardOrFile(rawInput: string, fileName?: string): P
     }
 
     // Key = Value inside an active WireGuard block
-    if (activeBlock && activeBlock.kind === 'wg' && /^[A-Za-z0-9_]+\s*=/.test(line)) {
+    if (activeBlock && activeBlock.kind === 'wg' && /^[A-Za-z0-9_.-]+\s*=/.test(line)) {
       activeBlock.lines.push(rawLine);
       continue;
     }
 
-    // Anything else ends any active block cleanly
-    flushActiveBlock();
-    pendingHeaders = [];
+    // Unrecognized descriptive line: keep inside active WG block if it doesn't end it, or ignore without wiping pendingHeaders
+    if (activeBlock) {
+      flushActiveBlock();
+    }
   }
   flushActiveBlock();
 
@@ -1143,7 +1175,7 @@ export function autoParseClipboardOrFile(rawInput: string, fileName?: string): P
     }
   }
 
-  // 5. Fallback: base64-encoded V2Ray bundle
+  // 6. Fallback: base64-encoded V2Ray bundle
   if (configs.length === 0 && !sawInvalidOrSkipped && skippedNoCountry === 0) {
     const decoded = safeDecodeBase64(trimmed);
     if (
