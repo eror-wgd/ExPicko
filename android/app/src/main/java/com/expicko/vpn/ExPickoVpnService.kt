@@ -367,6 +367,70 @@ class ExPickoVpnService : VpnService() {
         }
     }
 
+    private fun buildTproxyConfig(
+        tproxyConf: File,
+        mtu: Int,
+        tunIp: String,
+        socksPort: Int,
+        hevLogLevel: String,
+        preferIpv6: Boolean
+    ) {
+        val ipv6Line = if (preferIpv6) "\n              ipv6: 'fd00:10:10::1'" else ""
+        tproxyConf.writeText(
+            """
+            tunnel:
+              name: tun0
+              mtu: $mtu
+              multi-queue: false
+              ipv4: $tunIp$ipv6Line
+            socks5:
+              port: $socksPort
+              address: 127.0.0.1
+              udp: 'udp'
+            misc:
+              task-stack-size: 81920
+              tcp-buffer-size: 65536
+              connect-timeout: 5000
+              read-write-timeout: 60000
+              log-level: '$hevLogLevel'
+            """.trimIndent()
+        )
+    }
+
+    private suspend fun attachHevTunToRunningXray(
+        name: String,
+        settings: JSONObject
+    ) {
+        val mtu = settings.optInt("vpnMtu", 1500).coerceIn(1280, 9000)
+        val vpnDns = settings.optString("vpnDns", "9.9.9.9").trim().ifEmpty { "9.9.9.9" }
+        val socksPort = settings.optInt("socksPort", 10808)
+        val hevLogLevel = settings.optString("hevTunLogLevel", "warn")
+        val ifaceRaw = settings.optString("vpnInterfaceAddress", "10.10.14.x")
+        val tunIp = ifaceRaw.replace("x", "1").substringBefore("/").ifBlank { "10.10.14.1" }
+        val preferIpv6 = settings.optBoolean("preferIpv6", false)
+
+        val builder = Builder()
+            .setSession(name)
+            .setMtu(mtu)
+            .addAddress(tunIp, 24)
+            .addRoute("0.0.0.0", 0)
+            .addDnsServer(vpnDns)
+            .addDisallowedApplication(packageName)
+
+        if (preferIpv6) {
+            builder.addAddress("fd00:10:10::1", 64)
+            builder.addRoute("::", 0)
+        }
+
+        val pfd = establishTunWithRetry(builder, "Failed to establish VPN TUN")
+        tunPfd = pfd
+
+        val tproxyConf = File(filesDir, "tproxy.conf")
+        buildTproxyConfig(tproxyConf, mtu, tunIp, socksPort, hevLogLevel, preferIpv6)
+        HevTProxyBridge.start(tproxyConf.absolutePath, pfd.fd)
+        useHevTunActive = true
+    }
+
     private suspend fun startWireGuardWithFallback(
         opId: Long,
         configId: String,
@@ -376,29 +440,32 @@ class ExPickoVpnService : VpnService() {
         settings: JSONObject,
         isSecret: Boolean
     ) {
-        val primaryWgDns = wgDnsList.firstOrNull() ?: "9.9.9.9"
+        val cleanDnsList = wgDnsList.map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("9.9.9.9") }
+        val primaryWgDns = cleanDnsList.first()
         val exposedDnsLabel = if (isSecret) "Protected" else primaryWgDns
         val hasPeers = WireGuardManager.hasValidPeer(rawConf)
 
         if (hasPeers) {
             val wgSettings = JSONObject(settings.toString()).apply {
-                // Force Xray SOCKS5 + Hev TUN for unified single-VpnService WireGuard
                 put("useHevTun", true)
+                put("vpnDns", NetworkProbe.parseHostPort(primaryWgDns, "9.9.9.9", 53).first)
             }
             val socksPort = wgSettings.optInt("socksPort", 10808)
             var tunnelEstablished = false
 
             try {
+                // Probe WireGuard tunnel over Xray SOCKS5 BEFORE establishing any Android TUN
+                // so a dead peer never triggers dual-TUN churn on fallback!
                 val wgXrayJson = WireGuardManager.buildXrayJson(rawConf, wgSettings)
-                startXrayEngine(
-                    configId = configId,
-                    name = name,
-                    protocol = "WireGuard",
-                    xrayJson = wgXrayJson,
-                    settings = wgSettings,
-                    isSecret = isSecret,
-                    emitConnectedState = false
-                )
+                NetworkProbe.ensureXrayInit(this)
+                val controller = Libv2ray.newCoreController(object : CoreCallbackHandler {
+                    override fun startup(): Long = 0L
+                    override fun shutdown(): Long = 0L
+                    override fun onEmitStatus(l: Long, s: String?): Long = 0L
+                })
+                coreController = controller
+                useHevTunActive = false
+                controller.startLoop(wgXrayJson, 0)
                 tunnelEstablished = probeSocks5WireGuard(opId, socksPort)
             } catch (ce: CancellationException) {
                 throw ce
@@ -409,6 +476,8 @@ class ExPickoVpnService : VpnService() {
             if (operationSeq.get() != opId) return
 
             if (tunnelEstablished) {
+                attachHevTunToRunningXray(name, wgSettings)
+                if (operationSeq.get() != opId) return
                 startForegroundCompat(
                     "ExPickoVPN · $name",
                     if (isSecret) "Connected · Protected" else "WireGuard Connected"
@@ -425,14 +494,13 @@ class ExPickoVpnService : VpnService() {
                 return
             }
 
-            // WireGuard handshake/peer unreachable -> tear down Xray+Hev cleanly, stay in ExPickoVpnService, fall back to config DNS!
+            // WireGuard handshake/peer unreachable -> stop probe-only Xray cleanly and switch to this config's DNS TUN
             stopXrayAndDnsOnly()
-            delay(220)
+            delay(100)
             if (operationSeq.get() != opId) return
         }
 
-        // Fall back strictly to the DNS servers defined inside this WireGuard config
-        val fallbackServers = wgDnsList.map { NetworkProbe.parseHostPort(it, "9.9.9.9", 53) }
+        val fallbackServers = cleanDnsList.map { NetworkProbe.parseHostPort(it, "9.9.9.9", 53) }
         startDnsOrDohTunnel(
             configId = configId,
             name = name,
@@ -450,13 +518,13 @@ class ExPickoVpnService : VpnService() {
      * send real application payloads (HTTP HEAD + DNS-over-TCP) and verify remote server replies.
      */
     private suspend fun probeSocks5WireGuard(opId: Long, socksPort: Int): Boolean {
-        delay(350)
+        delay(250)
         for (attempt in 0 until 2) {
             if (operationSeq.get() != opId) return false
             if (probeSocks5HttpHead(socksPort)) return true
             if (operationSeq.get() != opId) return false
             if (probeSocks5DnsOverTcp(socksPort)) return true
-            if (attempt == 0) delay(250)
+            if (attempt == 0) delay(200)
         }
         return false
     }
@@ -471,7 +539,7 @@ class ExPickoVpnService : VpnService() {
         return try {
             sock = Socket()
             sock.soTimeout = timeoutMs
-            sock.connect(InetSocketAddress("127.0.0.1", socksPort), 1200)
+            sock.connect(InetSocketAddress("127.0.0.1", socksPort), 1000)
             val out = sock.getOutputStream()
             val inp = sock.getInputStream()
 
@@ -527,7 +595,7 @@ class ExPickoVpnService : VpnService() {
     }
 
     private fun probeSocks5HttpHead(socksPort: Int): Boolean {
-        val sock = openSocks5TcpTunnel(socksPort, byteArrayOf(1, 1, 1, 1), 80, 2200) ?: return false
+        val sock = openSocks5TcpTunnel(socksPort, byteArrayOf(1, 1, 1, 1), 80, 1800) ?: return false
         return try {
             sock.use { s ->
                 val out = s.getOutputStream()
@@ -548,7 +616,7 @@ class ExPickoVpnService : VpnService() {
     }
 
     private fun probeSocks5DnsOverTcp(socksPort: Int): Boolean {
-        val sock = openSocks5TcpTunnel(socksPort, byteArrayOf(8, 8, 8, 8), 53, 2200) ?: return false
+        val sock = openSocks5TcpTunnel(socksPort, byteArrayOf(8, 8, 8, 8), 53, 1800) ?: return false
         return try {
             sock.use { s ->
                 val out = s.getOutputStream()
@@ -615,10 +683,10 @@ class ExPickoVpnService : VpnService() {
         )
         dnsLoop = loop
 
-        if (!loop.probeConnection()) {
+        val probeOk = loop.probeConnection()
+        if (!probeOk && !wgFallback) {
             throw IllegalStateException(
                 if (mode == "DOH") "DoH server unreachable"
-                else if (wgFallback) "WireGuard peer & config DNS unreachable"
                 else "DNS server unreachable"
             )
         }

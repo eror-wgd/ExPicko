@@ -277,7 +277,9 @@ export function HomeScreen({
         <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xs mx-auto truncate">
           {isConnected
             ? connection.wgFallbackToDns
-              ? t.dnsFallbackBanner
+              ? !isSecret && connection.activeDnsUsed
+                ? `${t.dnsFallbackBanner} (${connection.activeDnsUsed})`
+                : t.dnsFallbackBanner
               : isSecret
                 ? `${activeCoreLabel} · ${t.protectedConfig}`
                 : activeDnsDisplay
@@ -396,7 +398,9 @@ export function HomeScreen({
                 className="font-mono-num text-[11px] font-bold"
                 style={{color: theme.connected}}
               >
-                {selectedConfig.latencyMs} ms
+                {selectedConfig.protocol === 'WireGuard' && selectedConfig.lastPingUsedDnsFallback
+                  ? `DNS · ${selectedConfig.latencyMs} ms`
+                  : `${selectedConfig.latencyMs} ms`}
               </div>
             )}
           </div>
@@ -493,7 +497,9 @@ export function HomeScreen({
               <div className="text-xs font-medium text-slate-600 dark:text-slate-300 truncate">
                 {selectedConfig && typeof selectedConfig.latencyMs === 'number' ? (
                   <span className="font-bold font-mono-num" style={{color: theme.connected}}>
-                    {selectedConfig.latencyMs} ms
+                    {selectedConfig.protocol === 'WireGuard' && selectedConfig.lastPingUsedDnsFallback
+                      ? `DNS · ${selectedConfig.latencyMs} ms`
+                      : `${selectedConfig.latencyMs} ms`}
                   </span>
                 ) : (
                   <span>{t.testLatency}</span>

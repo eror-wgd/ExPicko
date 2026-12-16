@@ -107,19 +107,42 @@ object NetworkProbe {
                     }
                 }
                 protocol == "WireGuard" -> {
-                    val epMs = if (host.isNotBlank() && host != "127.0.0.1" && port != 53) {
-                        pingTcp(host, port.takeIf { it > 0 } ?: 51820, 900)
-                    } else null
-                    if (epMs != null) {
+                    val rawConf = req.optString("rawContent")
+                    val wgDnsArg = req.optString("wgDns", "9.9.9.9")
+                        .split(",")
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .ifEmpty { listOf("9.9.9.9") }
+                    val dnsList = if (rawConf.isNotBlank()) {
+                        WireGuardManager.extractDnsServers(rawConf, wgDnsArg)
+                    } else {
+                        wgDnsArg
+                    }
+
+                    var realDelay = -1L
+                    if (rawConf.isNotBlank() && WireGuardManager.hasValidPeer(rawConf)) {
+                        val probeJson = try {
+                            WireGuardManager.buildProbeJson(rawConf)
+                        } catch (_: Throwable) {
+                            ""
+                        }
+                        if (probeJson.isNotBlank()) {
+                            ensureXrayInit(context)
+                            synchronized(xrayMeasureLock) {
+                                realDelay = try {
+                                    Libv2ray.measureOutboundDelay(probeJson, "https://www.gstatic.com/generate_204")
+                                } catch (_: Throwable) {
+                                    -1L
+                                }
+                            }
+                        }
+                    }
+
+                    if (realDelay > 0L) {
                         out.put("ok", true)
-                        out.put("latencyMs", epMs)
+                        out.put("latencyMs", realDelay)
                         out.put("usedDnsFallback", false)
                     } else {
-                        val dnsList = req.optString("wgDns", "9.9.9.9")
-                            .split(",")
-                            .map { it.trim() }
-                            .filter { it.isNotEmpty() }
-                            .ifEmpty { listOf("9.9.9.9") }
                         val parsedDns = dnsList.map { parseHostPort(it, "9.9.9.9", 53) }
                         val fbMs = pingDnsEndpointsParallel(parsedDns, 2500L)
                         out.put("ok", fbMs != null)
@@ -183,7 +206,7 @@ object NetworkProbe {
             try {
                 dnsPingExecutor.execute {
                     try {
-                        val ms = pingUdpDns(h, p) ?: pingTcp(h, p, 1800)
+                        val ms = pingUdpDns(h, p) ?: pingTcpDns(h, p, 1800)
                         if (ms != null) latencies.add(ms)
                     } catch (_: Throwable) {
                     } finally {
@@ -316,6 +339,7 @@ object NetworkProbe {
         return try {
             val query = byteArrayOf(
                 0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x03, 0x63, 0x6f, 0x6d,
                 0x00, 0x00, 0x01, 0x00, 0x01
             )
             val addr = InetAddress.getByName(host)
@@ -324,9 +348,41 @@ object NetworkProbe {
                 val start = System.nanoTime()
                 sock.send(DatagramPacket(query, query.size, addr, port))
                 val resp = ByteArray(512)
-                sock.receive(DatagramPacket(resp, resp.size))
+                val pkt = DatagramPacket(resp, resp.size)
+                sock.receive(pkt)
+                if (pkt.length < 12) return null
                 maxOf(1L, (System.nanoTime() - start) / 1_000_000L)
             }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun pingTcpDns(host: String, port: Int, timeoutMs: Int): Long? {
+        if (host.isBlank() || port !in 1..65535) return null
+        return try {
+            val query = byteArrayOf(
+                0x00, 0x1D,
+                0x12, 0x35, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x03, 0x63, 0x6f, 0x6d,
+                0x00, 0x00, 0x01, 0x00, 0x01
+            )
+            val start = System.nanoTime()
+            Socket().use { sock ->
+                sock.soTimeout = timeoutMs
+                sock.connect(InetSocketAddress(host, port), timeoutMs)
+                val out = sock.getOutputStream()
+                val inp = sock.getInputStream()
+                out.write(query)
+                out.flush()
+                val hdr = ByteArray(2)
+                if (inp.read(hdr, 0, 2) < 2) return null
+                val msgLen = ((hdr[0].toInt() and 0xFF) shl 8) or (hdr[1].toInt() and 0xFF)
+                if (msgLen < 12 || msgLen > 8192) return null
+                val body = ByteArray(minOf(msgLen, 64))
+                if (inp.read(body) < 12) return null
+            }
+            maxOf(1L, (System.nanoTime() - start) / 1_000_000L)
         } catch (_: Throwable) {
             null
         }

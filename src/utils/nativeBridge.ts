@@ -204,6 +204,7 @@ export async function nativePing(
       category: cfg.category,
       host: cfg.host,
       port: cfg.port,
+      rawContent: cfg.protocol === 'WireGuard' ? cfg.rawContent : '',
       dohUrl: cfg.dohUrl || cfg.rawContent,
       dnsPrimary: cfg.dns?.primary || '',
       dnsSecondary: cfg.dns?.secondary || '',

@@ -310,7 +310,11 @@ export function ServerListScreen({
             {isPinging ? (
               <RefreshCw className="w-3.5 h-3.5 animate-spin text-slate-400" />
             ) : typeof cfg.latencyMs === 'number' ? (
-              <span className="font-semibold">{cfg.latencyMs}ms</span>
+              <span className="font-semibold">
+                {cfg.protocol === 'WireGuard' && cfg.lastPingUsedDnsFallback
+                  ? `DNS · ${cfg.latencyMs}ms`
+                  : `${cfg.latencyMs}ms`}
+              </span>
             ) : cfg.latencyMs === null ? (
               <span className="text-rose-500 font-semibold">×</span>
             ) : (

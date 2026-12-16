@@ -1,5 +1,6 @@
 package com.expicko.vpn
 
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.InetAddress
@@ -73,7 +74,7 @@ object WireGuardManager {
             val value = noComment.substring(eqIdx + 1).trim()
             if (value.isEmpty()) continue
 
-            if (currentSection == "[interface]") {
+            if (currentSection == "[interface]" || currentSection.isEmpty()) {
                 when (key) {
                     "privatekey" -> privateKey = value
                     "address" -> {
@@ -140,18 +141,104 @@ object WireGuardManager {
         )
     }
 
+    private fun isValidCurve25519Key(rawKey: String): Boolean {
+        val clean = rawKey.trim()
+        if (clean.isEmpty()) return false
+        return try {
+            val decoded = Base64.decode(clean, Base64.DEFAULT)
+            decoded.size == 32
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     fun hasValidPeer(rawConf: String): Boolean {
-        return parseConf(rawConf).peers.isNotEmpty()
+        val parsed = parseConf(rawConf)
+        if (!isValidCurve25519Key(parsed.privateKey)) return false
+        return parsed.peers.any { p ->
+            isValidCurve25519Key(p.publicKey) &&
+                NetworkProbe.parseHostPort(p.endpoint, "", 0).let { (h, port) ->
+                    h.isNotBlank() && port in 1..65535
+                }
+        }
     }
 
     fun extractDnsServers(rawConf: String, fallback: List<String> = listOf("9.9.9.9")): List<String> {
         val parsed = parseConf(rawConf)
-        return if (parsed.dnsServers.isNotEmpty()) parsed.dnsServers else fallback
+        val hasExplicitDns = rawConf.lines().any { line ->
+            val clean = line.substringBefore("#").trim().lowercase()
+            clean.startsWith("dns") && clean.contains("=") && clean.substringAfter("=").trim().isNotEmpty()
+        }
+        return if (hasExplicitDns && parsed.dnsServers.isNotEmpty()) {
+            parsed.dnsServers
+        } else if (fallback.isNotEmpty()) {
+            fallback
+        } else {
+            parsed.dnsServers
+        }
+    }
+
+    fun buildProbeJson(rawConf: String): String {
+        val parsed = parseConf(rawConf)
+        if (!isValidCurve25519Key(parsed.privateKey)) return ""
+        val validPeers = parsed.peers.filter { p ->
+            isValidCurve25519Key(p.publicKey) &&
+                NetworkProbe.parseHostPort(p.endpoint, "", 0).let { (h, port) ->
+                    h.isNotBlank() && port in 1..65535
+                }
+        }
+        if (validPeers.isEmpty()) return ""
+
+        val peersArr = JSONArray()
+        for (p in validPeers) {
+            val resolvedEndpoint = resolveEndpointIfDomain(p.endpoint)
+            peersArr.put(
+                JSONObject().apply {
+                    put("publicKey", p.publicKey)
+                    if (p.presharedKey.isNotBlank() && isValidCurve25519Key(p.presharedKey)) {
+                        put("preSharedKey", p.presharedKey)
+                    }
+                    put("endpoint", resolvedEndpoint)
+                    put("allowedIPs", JSONArray(p.allowedIPs))
+                    put("keepAlive", p.persistentKeepalive)
+                }
+            )
+        }
+
+        val wgSettings = JSONObject().apply {
+            put("secretKey", parsed.privateKey)
+            put("address", JSONArray(parsed.addresses))
+            put("mtu", parsed.mtu)
+            put("domainStrategy", "ForceIP")
+            if (parsed.reserved != null) {
+                put("reserved", JSONArray(parsed.reserved))
+            }
+            put("peers", peersArr)
+        }
+
+        val cleanDnsIps = parsed.dnsServers.map { ep ->
+            NetworkProbe.parseHostPort(ep, "1.1.1.1", 53).first
+        }.plus("1.1.1.1").distinct()
+
+        return JSONObject().apply {
+            put("log", JSONObject().apply { put("loglevel", "none") })
+            put("dns", JSONObject().apply {
+                put("servers", JSONArray(cleanDnsIps))
+                put("queryStrategy", "UseIPv4")
+            })
+            put("outbounds", JSONArray().apply {
+                put(JSONObject().apply {
+                    put("tag", "proxy")
+                    put("protocol", "wireguard")
+                    put("settings", wgSettings)
+                })
+            })
+        }.toString()
     }
 
     fun buildXrayJson(rawConf: String, settings: JSONObject): String {
         val parsed = parseConf(rawConf)
-        if (parsed.privateKey.isBlank() || parsed.peers.isEmpty()) {
+        if (!isValidCurve25519Key(parsed.privateKey) || parsed.peers.isEmpty()) {
             throw IllegalStateException("WireGuard config missing PrivateKey or dialable Peer")
         }
 
