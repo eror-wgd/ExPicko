@@ -9,52 +9,82 @@ class NativeBridge(private val activity: MainActivity) {
 
     @JavascriptInterface
     fun startVpn(payloadJson: String) {
-        activity.requestStartVpn(payloadJson)
+        try {
+            activity.requestStartVpn(payloadJson)
+        } catch (_: Throwable) {
+        }
     }
 
     @JavascriptInterface
     fun stopVpn() {
-        activity.stopVpnService()
+        try {
+            activity.stopVpnService()
+        } catch (_: Throwable) {
+        }
     }
 
     @JavascriptInterface
     fun getVpnState(): String {
-        return VpnStateHolder.snapshot.toJson()
+        return try {
+            VpnStateHolder.snapshot.toJson()
+        } catch (_: Throwable) {
+            "{}"
+        }
     }
 
     @JavascriptInterface
     fun readClipboard(): String {
-        return activity.readSystemClipboard()
+        return try {
+            activity.readSystemClipboard()
+        } catch (_: Throwable) {
+            ""
+        }
     }
 
     @JavascriptInterface
     fun writeClipboard(text: String): Boolean {
-        return activity.writeSystemClipboard(text)
+        return try {
+            activity.writeSystemClipboard(text)
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     @JavascriptInterface
     fun exportFile(fileName: String, content: String) {
-        activity.requestExportFile(fileName, content)
+        try {
+            activity.requestExportFile(fileName, content)
+        } catch (_: Throwable) {
+        }
     }
 
     @JavascriptInterface
     fun pingAsync(reqId: String, payloadJson: String) {
-        activity.runAsyncBridgeTask(reqId) {
-            NetworkProbe.ping(activity.applicationContext, payloadJson)
+        try {
+            activity.runAsyncBridgeTask(reqId) {
+                NetworkProbe.ping(activity.applicationContext, payloadJson)
+            }
+        } catch (_: Throwable) {
         }
     }
 
     @JavascriptInterface
     fun fetchSubscriptionAsync(reqId: String, url: String) {
-        activity.runAsyncBridgeTask(reqId) {
-            NetworkProbe.fetchSubscription(url)
+        try {
+            activity.runAsyncBridgeTask(reqId) {
+                NetworkProbe.fetchSubscription(url)
+            }
+        } catch (_: Throwable) {
         }
     }
 
     @JavascriptInterface
     fun geoipAsync(reqId: String, hostsJson: String) {
-        activity.runAsyncBridgeTask(reqId) {
-            NetworkProbe.geoip(hostsJson)
+        try {
+            activity.runAsyncBridgeTask(reqId) {
+                NetworkProbe.geoip(hostsJson)
+            }
+        } catch (_: Throwable) {
         }
     }
 }

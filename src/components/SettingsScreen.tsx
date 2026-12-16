@@ -471,12 +471,12 @@ export function SettingsScreen({
       {dialog &&
         createPortal(
           <div
-            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4"
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/55 p-4"
             onClick={() => setDialog(null)}
           >
             <div
               onClick={(e) => e.stopPropagation()}
-              className="animate-modal-pop theme-surface w-full max-w-sm rounded-3xl border p-5 space-y-4 shadow-2xl"
+              className="animate-modal-pop theme-surface w-full max-w-sm max-h-[85dvh] overflow-y-auto rounded-3xl border p-5 space-y-4 shadow-2xl"
             >
               <h4 className="font-display font-bold text-base text-slate-900 dark:text-slate-100">
                 {dialog.title}

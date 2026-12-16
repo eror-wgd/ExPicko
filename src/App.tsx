@@ -1,5 +1,5 @@
 import {Globe2, Link2, Moon, Shield, Sliders, Sun, X} from 'lucide-react';
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {Component, type ReactNode, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {AddConfigModals, type ModalMode} from './components/AddConfigModals.tsx';
 import {BrandMark} from './components/BrandMark.tsx';
 import {HomeScreen} from './components/HomeScreen.tsx';
@@ -101,7 +101,50 @@ function loadAndRepairConfigs(): VpnConfig[] {
   });
 }
 
+class AppErrorBoundary extends Component<
+  {children: ReactNode},
+  {hasError: boolean}
+> {
+  constructor(props: {children: ReactNode}) {
+    super(props);
+    this.state = {hasError: false};
+  }
+
+  static getDerivedStateFromError() {
+    return {hasError: true};
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-[100dvh] flex flex-col items-center justify-center p-6 text-center bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100 space-y-4">
+          <div className="font-display font-bold text-lg">ExPickoVPN</div>
+          <p className="text-sm text-slate-500 dark:text-slate-400 max-w-xs">
+            Unexpected display error occurred.
+          </p>
+          <button
+            type="button"
+            onClick={() => this.setState({hasError: false})}
+            className="px-5 py-2.5 rounded-xl bg-rose-600 text-white text-sm font-semibold cursor-pointer"
+          >
+            Reload
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
+  return (
+    <AppErrorBoundary>
+      <AppContent />
+    </AppErrorBoundary>
+  );
+}
+
+function AppContent() {
   const [configs, setConfigs] = useState<VpnConfig[]>(() => loadAndRepairConfigs());
   const [subscriptions, setSubscriptions] = useState<SubscriptionItem[]>(() =>
     readStorage('expicko_subs', [])
@@ -468,7 +511,7 @@ export default function App() {
       setIsPingingAll(true);
       try {
         const queue = [...visible];
-        const concurrency = isNativeAndroid() ? 2 : 6;
+        const concurrency = isNativeAndroid() ? 1 : 6;
         const workers = Array.from({length: Math.min(concurrency, queue.length)}, async () => {
           while (queue.length > 0) {
             const next = queue.shift();
@@ -695,7 +738,10 @@ export default function App() {
 
   const handleSelectConfig = (cfg: VpnConfig) => {
     setSelectedConfigId(cfg.id);
-    if (connection.status === 'connected' && connection.configId !== cfg.id) {
+    if (
+      (connection.status === 'connected' || connection.status === 'connecting') &&
+      connection.configId !== cfg.id
+    ) {
       if (isNativeAndroid()) nativeStopVpn();
       setConnection({
         status: 'disconnected',
@@ -1035,9 +1081,9 @@ export default function App() {
       {/* Offline Banner */}
       <OfflineIndicator t={t} />
 
-      {/* Toast Notification (Responsive wrap + dismiss button so long core messages never clip) */}
+      {/* Toast Notification (Centered cleanly across LTR/RTL with wrap & dismiss button) */}
       {toast && (
-        <div className="animate-toast-in fixed top-[calc(3.75rem+var(--safe-top))] left-1/2 -translate-x-1/2 z-[110] w-[min(92vw,420px)] px-4 py-3 rounded-2xl shadow-2xl text-xs font-semibold text-white bg-slate-900/95 dark:bg-slate-800/95 backdrop-blur-md border border-white/15 flex items-start justify-between gap-2.5">
+        <div className="animate-toast-in fixed top-[calc(3.75rem+var(--safe-top))] inset-x-4 mx-auto max-w-[420px] z-[110] px-4 py-3 rounded-2xl shadow-2xl text-xs font-semibold text-white bg-slate-900/95 dark:bg-slate-800/95 border border-white/15 flex items-start justify-between gap-2.5">
           <span
             className={`break-words leading-relaxed flex-1 ${
               toast.isError ? 'text-rose-300' : 'text-emerald-300'
@@ -1090,7 +1136,7 @@ export default function App() {
                 strokeDasharray="95 250"
               />
             </svg>
-            <div className="w-22 h-22 rounded-3xl bg-white/15 backdrop-blur-md border border-white/25 shadow-2xl flex items-center justify-center">
+            <div className="w-22 h-22 rounded-3xl bg-white/20 border border-white/25 shadow-2xl flex items-center justify-center">
               <BrandMark size={64} />
             </div>
           </div>

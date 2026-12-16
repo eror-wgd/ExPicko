@@ -96,13 +96,17 @@ export function ServerListScreen({
       }
       if (!q) return true;
       const country = getCountryInfo(cfg.countryCode);
+      const nameLower = (cfg.name || '').toLowerCase();
+      const protoLower = (cfg.protocol || '').toLowerCase();
+      const hostLower = (cfg.host || '').toLowerCase();
+      const codeLower = (cfg.countryCode || '').toLowerCase();
       return (
-        cfg.name.toLowerCase().includes(q) ||
-        cfg.protocol.toLowerCase().includes(q) ||
-        (!cfg.secret && cfg.host.toLowerCase().includes(q)) ||
+        nameLower.includes(q) ||
+        protoLower.includes(q) ||
+        (!cfg.secret && hostLower.includes(q)) ||
         country.en.toLowerCase().includes(q) ||
         country.fa.toLowerCase().includes(q) ||
-        cfg.countryCode.toLowerCase().includes(q) ||
+        codeLower.includes(q) ||
         (cfg.subscriptionName?.toLowerCase().includes(q) ?? false)
       );
     });
@@ -627,7 +631,7 @@ export function ServerListScreen({
       {topMenuOpen &&
         createPortal(
           <div
-            className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm p-0 sm:p-4"
+            className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/55 p-0 sm:p-4"
             onClick={() => setTopMenuOpen(false)}
           >
             <div
@@ -694,7 +698,7 @@ export function ServerListScreen({
       {actionSheetConfig &&
         createPortal(
           <div
-            className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm p-0 sm:p-4"
+            className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/55 p-0 sm:p-4"
             onClick={() => setActionSheetConfig(null)}
           >
             <div

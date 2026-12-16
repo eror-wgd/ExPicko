@@ -153,14 +153,15 @@ export function normalizeCountryCode(raw: string): string {
   return 'ZZ';
 }
 
-export function codeToFlagEmoji(code: string): string {
-  const upper = code.toUpperCase();
+export function codeToFlagEmoji(code?: string): string {
+  const upper = (code || 'ZZ').trim().toUpperCase();
   if (!/^[A-Z]{2}$/.test(upper) || upper === 'ZZ') return '🌐';
   return String.fromCodePoint(...[...upper].map((ch) => 127397 + ch.charCodeAt(0)));
 }
 
-export function getCountryInfo(code: string): {code: string; flag: string; en: string; fa: string} {
-  const upper = code.toUpperCase() === 'UK' ? 'GB' : code.toUpperCase();
+export function getCountryInfo(code?: string): {code: string; flag: string; en: string; fa: string} {
+  const raw = (code || 'ZZ').trim().toUpperCase();
+  const upper = raw === 'UK' ? 'GB' : raw || 'ZZ';
   const found = COUNTRY_MAP.get(upper);
   if (found) return found;
   if (/^[A-Z]{2}$/.test(upper) && upper !== 'ZZ') {

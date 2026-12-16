@@ -446,3 +446,16 @@ export function buildXrayConfigJson(cfg: VpnConfig, settings: V2raySettings): st
 
   return JSON.stringify(fullConfig);
 }
+
+export function buildXrayProbeJson(cfg: VpnConfig, settings: V2raySettings): string {
+  if (cfg.category !== 'v2ray') return '';
+  try {
+    const outbound = buildOutboundFromUri(cfg, settings);
+    return JSON.stringify({
+      log: {loglevel: 'none'},
+      outbounds: [outbound],
+    });
+  } catch {
+    return '';
+  }
+}

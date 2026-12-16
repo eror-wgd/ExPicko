@@ -14,6 +14,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -21,6 +22,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -38,6 +40,7 @@ import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
+    private lateinit var rootContainer: FrameLayout
     private lateinit var webView: WebView
     private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -101,7 +104,7 @@ class MainActivity : AppCompatActivity() {
                     contentResolver.openOutputStream(uri)?.use { out ->
                         out.write(content.toByteArray(Charsets.UTF_8))
                     }
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                 }
             }
         }
@@ -134,14 +137,29 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        rootContainer = FrameLayout(this)
         webView = WebView(this)
-        setContentView(webView)
+        rootContainer.addView(
+            webView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        setContentView(rootContainer)
 
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
-        ViewCompat.setOnApplyWindowInsetsListener(webView) { _, insets ->
-            val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, insets ->
+            val sysBars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            // Shrink container by IME height so WebView & edit/input modals stay cleanly above the soft keyboard
+            if (view.paddingBottom != imeBottom) {
+                view.setPadding(0, 0, 0, imeBottom)
+            }
             safeTopDp = sysBars.top / density
-            safeBottomDp = sysBars.bottom / density
+            safeBottomDp = if (imeBottom > 0) 0f else (sysBars.bottom / density)
             pushSafeAreaToWebView()
             insets
         }
@@ -205,6 +223,19 @@ class MainActivity : AppCompatActivity() {
                 super.onPageFinished(view, url)
                 pushSafeAreaToWebView()
             }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?
+            ): Boolean {
+                if (!isDestroyed && !isFinishing) {
+                    try {
+                        webView.loadUrl("https://appassets.androidplatform.net/index.html")
+                    } catch (_: Throwable) {
+                    }
+                }
+                return true
+            }
         }
 
         webView.webChromeClient = object : WebChromeClient() {
@@ -227,12 +258,7 @@ class MainActivity : AppCompatActivity() {
 
         VpnStateHolder.listener = { snapshot ->
             val escaped = JSONObject.quote(snapshot.toJson())
-            runOnUiThread {
-                webView.evaluateJavascript(
-                    "window.__expickoNativeEvent && window.__expickoNativeEvent($escaped);",
-                    null
-                )
-            }
+            safeEvalJs("window.__expickoNativeEvent && window.__expickoNativeEvent($escaped);")
         }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -248,20 +274,32 @@ class MainActivity : AppCompatActivity() {
         webView.loadUrl("https://appassets.androidplatform.net/index.html")
     }
 
+    private fun safeEvalJs(script: String) {
+        if (isDestroyed || isFinishing) return
+        runOnUiThread {
+            if (isDestroyed || isFinishing) return@runOnUiThread
+            try {
+                webView.evaluateJavascript(script, null)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     private fun pushSafeAreaToWebView() {
         val topPx = safeTopDp.toInt()
         val bottomPx = safeBottomDp.toInt()
-        webView.post {
-            webView.evaluateJavascript(
-                "document.documentElement.style.setProperty('--safe-top','${topPx}px');document.documentElement.style.setProperty('--safe-bottom','${bottomPx}px');",
-                null
-            )
-        }
+        safeEvalJs(
+            "document.documentElement.style.setProperty('--safe-top','${topPx}px');document.documentElement.style.setProperty('--safe-bottom','${bottomPx}px');"
+        )
     }
 
     override fun onDestroy() {
         VpnStateHolder.listener = null
         activityScope.cancel()
+        try {
+            webView.destroy()
+        } catch (_: Throwable) {
+        }
         super.onDestroy()
     }
 
@@ -269,17 +307,12 @@ class MainActivity : AppCompatActivity() {
         activityScope.launch {
             val resultJson = try {
                 block()
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 "{}"
             }
             val escapedId = JSONObject.quote(reqId)
             val escapedPayload = JSONObject.quote(resultJson)
-            runOnUiThread {
-                webView.evaluateJavascript(
-                    "window.__expickoNativeCallback && window.__expickoNativeCallback($escapedId, $escapedPayload);",
-                    null
-                )
-            }
+            safeEvalJs("window.__expickoNativeCallback && window.__expickoNativeCallback($escapedId, $escapedPayload);")
         }
     }
 
@@ -292,7 +325,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 ""
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             ""
         }
     }
@@ -302,56 +335,85 @@ class MainActivity : AppCompatActivity() {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("ExPickoVPN", text))
             true
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             false
         }
     }
 
     fun requestExportFile(fileName: String, content: String) {
         runOnUiThread {
-            pendingExportContent = content
-            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "*/*"
-                putExtra(Intent.EXTRA_TITLE, fileName)
+            try {
+                pendingExportContent = content
+                val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    putExtra(Intent.EXTRA_TITLE, fileName)
+                }
+                exportFileLauncher.launch(intent)
+            } catch (_: Throwable) {
             }
-            exportFileLauncher.launch(intent)
         }
     }
 
     fun requestStartVpn(payloadJson: String) {
         runOnUiThread {
-            val configId = try {
-                JSONObject(payloadJson).optString("configId").ifBlank { null }
-            } catch (_: Exception) {
-                null
-            }
-            VpnStateHolder.update(VpnSnapshot(status = "connecting", configId = configId))
+            try {
+                val configId = try {
+                    JSONObject(payloadJson).optString("configId").ifBlank { null }
+                } catch (_: Throwable) {
+                    null
+                }
+                VpnStateHolder.update(VpnSnapshot(status = "connecting", configId = configId))
 
-            val prepareIntent = VpnService.prepare(this)
-            if (prepareIntent != null) {
-                pendingVpnPayload = payloadJson
-                vpnPermissionLauncher.launch(prepareIntent)
-            } else {
-                launchVpnService(payloadJson)
+                val prepareIntent = VpnService.prepare(this)
+                if (prepareIntent != null) {
+                    pendingVpnPayload = payloadJson
+                    vpnPermissionLauncher.launch(prepareIntent)
+                } else {
+                    launchVpnService(payloadJson)
+                }
+            } catch (t: Throwable) {
+                VpnStateHolder.update(
+                    VpnSnapshot(
+                        status = "disconnected",
+                        configId = null,
+                        error = t.message ?: "Failed to start VPN",
+                        errorTimestamp = System.currentTimeMillis()
+                    )
+                )
             }
         }
     }
 
     private fun launchVpnService(payloadJson: String) {
-        val intent = Intent(this, ExPickoVpnService::class.java).apply {
-            action = ExPickoVpnService.ACTION_START
-            putExtra(ExPickoVpnService.EXTRA_PAYLOAD, payloadJson)
+        try {
+            val intent = Intent(this, ExPickoVpnService::class.java).apply {
+                action = ExPickoVpnService.ACTION_START
+                putExtra(ExPickoVpnService.EXTRA_PAYLOAD, payloadJson)
+            }
+            ContextCompat.startForegroundService(this, intent)
+        } catch (t: Throwable) {
+            VpnStateHolder.update(
+                VpnSnapshot(
+                    status = "disconnected",
+                    configId = null,
+                    error = t.message ?: "Unable to launch VPN service",
+                    errorTimestamp = System.currentTimeMillis()
+                )
+            )
         }
-        ContextCompat.startForegroundService(this, intent)
     }
 
     fun stopVpnService() {
         runOnUiThread {
-            val intent = Intent(this, ExPickoVpnService::class.java).apply {
-                action = ExPickoVpnService.ACTION_STOP
+            try {
+                val intent = Intent(this, ExPickoVpnService::class.java).apply {
+                    action = ExPickoVpnService.ACTION_STOP
+                }
+                startService(intent)
+            } catch (_: Throwable) {
+                VpnStateHolder.update(VpnSnapshot(status = "disconnected", configId = null))
             }
-            startService(intent)
         }
     }
 }

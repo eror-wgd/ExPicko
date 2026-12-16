@@ -41,7 +41,7 @@ export function PWAInstallButton({t, theme}: PWAInstallButtonProps) {
 
       {showGuide &&
         createPortal(
-          <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
+          <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/55 p-4">
             <div className="w-full max-w-sm rounded-3xl bg-white dark:bg-[#1B222A] border border-black/10 dark:border-white/10 p-5 space-y-4 shadow-2xl">
               <div className="flex items-center justify-between">
                 <h3 className="font-display font-bold text-base text-slate-900 dark:text-slate-100">

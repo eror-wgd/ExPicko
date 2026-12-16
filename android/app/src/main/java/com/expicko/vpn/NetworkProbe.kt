@@ -22,13 +22,13 @@ object NetworkProbe {
     @Volatile
     private var xrayInited = false
 
+    private val xrayMeasureLock = Any()
+    private val dnsPingExecutor = Executors.newCachedThreadPool()
+
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .build()
-
-    private val xrayPingSemaphore = java.util.concurrent.Semaphore(2)
-    private val dnsPingExecutor = Executors.newCachedThreadPool()
 
     fun ensureXrayInit(context: Context) {
         if (xrayInited) return
@@ -46,13 +46,13 @@ object NetworkProbe {
                                     input.copyTo(output)
                                 }
                             }
-                        } catch (_: Exception) {
+                        } catch (_: Throwable) {
                         }
                     }
                 }
                 Libv2ray.initCoreEnv(assetDir.absolutePath, "")
                 xrayInited = true
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }
     }
@@ -100,28 +100,15 @@ object NetworkProbe {
                         out.put("latencyMs", JSONObject.NULL)
                         out.put("usedDnsFallback", false)
                     } else {
-                        val latencies = Collections.synchronizedList(mutableListOf<Long>())
-                        val latch = CountDownLatch(parsedEndpoints.size)
-                        for ((_, hp) in parsedEndpoints) {
-                            dnsPingExecutor.execute {
-                                try {
-                                    val ms = pingUdpDns(hp.first, hp.second) ?: pingTcp(hp.first, hp.second, 2000)
-                                    if (ms != null) latencies.add(ms)
-                                } finally {
-                                    latch.countDown()
-                                }
-                            }
-                        }
-                        latch.await(2700, TimeUnit.MILLISECONDS)
-                        val bestMs = latencies.minOrNull()
+                        val bestMs = pingDnsEndpointsParallel(parsedEndpoints.map { it.second }, 2700L)
                         out.put("ok", bestMs != null)
                         out.put("latencyMs", bestMs ?: JSONObject.NULL)
                         out.put("usedDnsFallback", false)
                     }
                 }
                 protocol == "WireGuard" -> {
-                    val epMs = if (host.isNotBlank() && host != "127.0.0.1") {
-                        pingTcp(host, port.takeIf { it > 0 } ?: 51820, 1800)
+                    val epMs = if (host.isNotBlank() && host != "127.0.0.1" && port != 53) {
+                        pingTcp(host, port.takeIf { it > 0 } ?: 51820, 900)
                     } else null
                     if (epMs != null) {
                         out.put("ok", true)
@@ -133,49 +120,43 @@ object NetworkProbe {
                             .map { it.trim() }
                             .filter { it.isNotEmpty() }
                             .ifEmpty { listOf("9.9.9.9") }
-                        val latencies = Collections.synchronizedList(mutableListOf<Long>())
-                        val latch = CountDownLatch(dnsList.size)
-                        for (ep in dnsList) {
-                            val (fbHost, fbPort) = parseHostPort(ep, "9.9.9.9", 53)
-                            dnsPingExecutor.execute {
-                                try {
-                                    val ms = pingUdpDns(fbHost, fbPort) ?: pingTcp(fbHost, fbPort, 2000)
-                                    if (ms != null) latencies.add(ms)
-                                } finally {
-                                    latch.countDown()
-                                }
-                            }
-                        }
-                        latch.await(2500, TimeUnit.MILLISECONDS)
-                        val fbMs = latencies.minOrNull()
+                        val parsedDns = dnsList.map { parseHostPort(it, "9.9.9.9", 53) }
+                        val fbMs = pingDnsEndpointsParallel(parsedDns, 2500L)
                         out.put("ok", fbMs != null)
                         out.put("latencyMs", fbMs ?: JSONObject.NULL)
                         out.put("usedDnsFallback", fbMs != null)
                     }
                 }
-                category == "v2ray" || category == "json" -> {
-                    ensureXrayInit(context)
-                    val xrayJson = req.optString("xrayJson")
-                    val delay = if (xrayJson.isNotBlank()) {
-                        var measured = -1L
-                        try {
-                            xrayPingSemaphore.acquire()
-                            measured = Libv2ray.measureOutboundDelay(xrayJson, "https://www.gstatic.com/generate_204")
-                        } catch (_: Exception) {
-                            measured = -1L
-                        } finally {
-                            xrayPingSemaphore.release()
-                        }
-                        measured
-                    } else -1L
-                    if (delay > 0) {
-                        out.put("ok", true)
-                        out.put("latencyMs", delay)
+                category == "json" -> {
+                    // Use direct TCP reachability for custom JSON configs to prevent Go measureOutboundDelay panics on WireGuard/FakeDNS/fragment JSONs
+                    val tcpMs = pingTcp(host, port.takeIf { it > 0 } ?: 443, 2500)
+                    out.put("ok", tcpMs != null)
+                    out.put("latencyMs", tcpMs ?: JSONObject.NULL)
+                    out.put("usedDnsFallback", false)
+                }
+                category == "v2ray" -> {
+                    // TCP pre-check first: never spawn Go core for unreachable servers
+                    val tcpMs = pingTcp(host, port.takeIf { it > 0 } ?: 443, 2200)
+                    if (tcpMs == null) {
+                        out.put("ok", false)
+                        out.put("latencyMs", JSONObject.NULL)
                         out.put("usedDnsFallback", false)
                     } else {
-                        val tcpMs = pingTcp(host, port.takeIf { it > 0 } ?: 443, 2500)
-                        out.put("ok", tcpMs != null)
-                        out.put("latencyMs", tcpMs ?: JSONObject.NULL)
+                        val probeJson = req.optString("xrayProbeJson", req.optString("xrayJson"))
+                        var realDelay = -1L
+                        if (probeJson.isNotBlank()) {
+                            ensureXrayInit(context)
+                            synchronized(xrayMeasureLock) {
+                                realDelay = try {
+                                    Libv2ray.measureOutboundDelay(probeJson, "https://www.gstatic.com/generate_204")
+                                } catch (_: Throwable) {
+                                    -1L
+                                }
+                            }
+                        }
+                        val finalMs = if (realDelay > 0L) realDelay else tcpMs
+                        out.put("ok", true)
+                        out.put("latencyMs", finalMs)
                         out.put("usedDnsFallback", false)
                     }
                 }
@@ -186,12 +167,38 @@ object NetworkProbe {
                     out.put("usedDnsFallback", false)
                 }
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             out.put("ok", false)
             out.put("latencyMs", JSONObject.NULL)
             out.put("usedDnsFallback", false)
         }
         return out.toString()
+    }
+
+    private fun pingDnsEndpointsParallel(endpoints: List<Pair<String, Int>>, timeoutMs: Long): Long? {
+        if (endpoints.isEmpty()) return null
+        val latencies = Collections.synchronizedList(mutableListOf<Long>())
+        val latch = CountDownLatch(endpoints.size)
+        for ((h, p) in endpoints) {
+            try {
+                dnsPingExecutor.execute {
+                    try {
+                        val ms = pingUdpDns(h, p) ?: pingTcp(h, p, 1800)
+                        if (ms != null) latencies.add(ms)
+                    } catch (_: Throwable) {
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+            } catch (_: Throwable) {
+                latch.countDown()
+            }
+        }
+        try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+        }
+        return synchronized(latencies) { latencies.minOrNull() }
     }
 
     fun fetchSubscription(url: String): String {
@@ -212,7 +219,7 @@ object NetworkProbe {
                 }
             }
             out.toString()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             out.put("ok", false)
             out.toString()
         }
@@ -231,7 +238,7 @@ object NetworkProbe {
                     val ip = InetAddress.getByName(host).hostAddress ?: continue
                     hostToIp[host] = ip
                     uniqueIps.add(ip)
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                 }
             }
 
@@ -261,7 +268,7 @@ object NetworkProbe {
                             }
                         }
                     }
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                 }
             }
 
@@ -278,7 +285,7 @@ object NetworkProbe {
                             }
                         }
                     }
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                 }
             }
 
@@ -286,7 +293,7 @@ object NetworkProbe {
                 val cc = ipToCountry[ip]
                 if (cc != null) out.put(host, cc)
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         return out.toString()
     }
@@ -299,7 +306,7 @@ object NetworkProbe {
                 s.connect(InetSocketAddress(host, port), timeoutMs)
             }
             maxOf(1L, (System.nanoTime() - start) / 1_000_000L)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }
@@ -313,14 +320,14 @@ object NetworkProbe {
             )
             val addr = InetAddress.getByName(host)
             DatagramSocket().use { sock ->
-                sock.soTimeout = 2200
+                sock.soTimeout = 2000
                 val start = System.nanoTime()
                 sock.send(DatagramPacket(query, query.size, addr, port))
                 val resp = ByteArray(512)
                 sock.receive(DatagramPacket(resp, resp.size))
                 maxOf(1L, (System.nanoTime() - start) / 1_000_000L)
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }
@@ -344,7 +351,7 @@ object NetworkProbe {
                 if (bytes.size < 12) return null
                 maxOf(1L, (System.nanoTime() - start) / 1_000_000L)
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }

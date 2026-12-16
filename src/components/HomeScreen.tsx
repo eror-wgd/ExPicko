@@ -181,7 +181,7 @@ export function HomeScreen({
   const activeProtoLabel = protocols.find((p) => p.id === protocolFilter)?.label || t.protoAuto;
 
   return (
-    <div className="flex flex-col items-center pb-6">
+    <div className="flex flex-col items-center pb-10">
       {/* ExpressVPN 12.72.1 Concentric Arch Hero Banner */}
       <div className="relative w-full h-64 sm:h-68 lg:h-58 flex flex-col items-center justify-end select-none">
         <div
@@ -573,7 +573,7 @@ export function HomeScreen({
       {protocolSheetOpen &&
         createPortal(
           <div
-            className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm p-0 sm:p-4"
+            className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/55 p-0 sm:p-4"
             onClick={() => setProtocolSheetOpen(false)}
           >
             <div
@@ -597,7 +597,7 @@ export function HomeScreen({
                   <X className="w-5 h-5" />
                 </button>
               </div>
-              <div className="p-4 space-y-2 max-h-[75vh] overflow-y-auto">
+              <div className="p-4 space-y-2 max-h-[75dvh] overflow-y-auto">
                 {protocols.map((p) => {
                   const active = protocolFilter === p.id;
                   return (

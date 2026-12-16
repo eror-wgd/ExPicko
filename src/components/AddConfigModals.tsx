@@ -543,7 +543,7 @@ export function AddConfigModals({
   const countryOptions = COUNTRY_CATALOG.filter((c) => c.code !== 'ZZ');
 
   return createPortal(
-    <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm p-0 sm:p-4">
+    <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/55 p-0 sm:p-4">
       <input
         ref={fileInputRef}
         type="file"
@@ -556,7 +556,7 @@ export function AddConfigModals({
         }}
       />
 
-      <div className="animate-modal-pop theme-surface w-full sm:max-w-lg max-h-[90vh] flex flex-col rounded-t-3xl sm:rounded-3xl border shadow-2xl overflow-hidden">
+      <div className="animate-modal-pop theme-surface w-full sm:max-w-lg max-h-[90dvh] flex flex-col rounded-t-3xl sm:rounded-3xl border shadow-2xl overflow-hidden">
         {/* Drag handle (mobile) + Header */}
         <div className="sm:hidden w-10 h-1.5 bg-slate-300 dark:bg-slate-600 rounded-full mx-auto mt-3" />
         <div className="flex items-center justify-between px-5 py-4 border-b border-black/8 dark:border-white/10">

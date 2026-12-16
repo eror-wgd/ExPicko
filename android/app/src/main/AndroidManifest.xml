@@ -25,14 +25,15 @@
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout|uiMode"
             android:exported="true"
-            android:launchMode="singleTask">
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
 
-        <!-- Primary ExPicko VpnService for Xray (V2ray/JSON), Hev TUN, DNS Changer, DoH & WireGuard DNS Fallback -->
+        <!-- Unified ExPicko VpnService for Xray (V2ray/JSON/WireGuard), Hev TUN, DNS Changer, DoH & WireGuard DNS Fallback -->
         <service
             android:name=".ExPickoVpnService"
             android:exported="false"
@@ -44,17 +45,6 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="vpn" />
-        </service>
-
-        <!-- Official WireGuard GoBackend VpnService -->
-        <service
-            android:name="com.wireguard.android.backend.GoBackend$VpnService"
-            android:exported="false"
-            android:permission="android.permission.BIND_VPN_SERVICE"
-            tools:replace="android:exported">
-            <intent-filter>
-                <action android:name="android.net.VpnService" />
-            </intent-filter>
         </service>
     </application>
 

@@ -1,5 +1,5 @@
 import type {V2raySettings, VpnConfig} from '../types/vpn.ts';
-import {buildXrayConfigJson} from './xrayConfigBuilder.ts';
+import {buildXrayConfigJson, buildXrayProbeJson} from './xrayConfigBuilder.ts';
 
 export interface NativeVpnEvent {
   status: 'disconnected' | 'connecting' | 'connected';
@@ -108,28 +108,36 @@ export function nativeExportFile(fileName: string, content: string): void {
 
 export function nativeStartVpn(cfg: VpnConfig, settings: V2raySettings): void {
   if (!window.ExPickoNative) return;
-  let xrayJson = '';
-  if (cfg.category === 'v2ray' || cfg.category === 'json') {
-    xrayJson = buildXrayConfigJson(cfg, settings);
-  }
-  const payload = {
-    configId: cfg.id,
-    name: cfg.name,
-    protocol: cfg.protocol,
-    category: cfg.category,
-    secret: cfg.secret,
-    rawContent: cfg.rawContent,
-    xrayJson,
-    wireguard: cfg.wireguard || null,
-    dns: cfg.dns || null,
-    dohUrl: cfg.dohUrl || null,
-    settings,
-  };
-  window.ExPickoNative.startVpn(JSON.stringify(payload));
+  try {
+    let xrayJson = '';
+    if (cfg.category === 'v2ray' || cfg.category === 'json') {
+      try {
+        xrayJson = buildXrayConfigJson(cfg, settings);
+      } catch {
+        xrayJson = cfg.rawContent || '';
+      }
+    }
+    const payload = {
+      configId: cfg.id,
+      name: cfg.name,
+      protocol: cfg.protocol,
+      category: cfg.category,
+      secret: cfg.secret,
+      rawContent: cfg.rawContent,
+      xrayJson,
+      wireguard: cfg.wireguard || null,
+      dns: cfg.dns || null,
+      dohUrl: cfg.dohUrl || null,
+      settings,
+    };
+    window.ExPickoNative.startVpn(JSON.stringify(payload));
+  } catch {}
 }
 
 export function nativeStopVpn(): void {
-  window.ExPickoNative?.stopVpn();
+  try {
+    window.ExPickoNative?.stopVpn();
+  } catch {}
 }
 
 export function nativeGetVpnState(): NativeVpnEvent | null {
@@ -154,9 +162,9 @@ export async function nativePing(
     return {ok: false, latencyMs: null, usedDnsFallback: false};
   }
   try {
-    let xrayJson = '';
-    if (cfg.category === 'v2ray' || cfg.category === 'json') {
-      xrayJson = buildXrayConfigJson(cfg, settings);
+    let xrayProbeJson = '';
+    if (cfg.category === 'v2ray') {
+      xrayProbeJson = buildXrayProbeJson(cfg, settings);
     }
     const dnsEndpoints = cfg.dns
       ? [
@@ -178,7 +186,7 @@ export async function nativePing(
       dnsSecondaryIpv6: cfg.dns?.secondaryIpv6 || '',
       dnsEndpoints,
       wgDns: cfg.wireguard?.dns || '9.9.9.9',
-      xrayJson,
+      xrayProbeJson,
     };
     const resRaw = await invokeNativeAsync(
       (reqId) => window.ExPickoNative!.pingAsync(reqId, JSON.stringify(payload)),
