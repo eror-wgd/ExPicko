@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer White Shield Frame -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,21L78,31.5V52.5C78,68.8 67.8,81.8 54,87C40.2,81.8 30,68.8 30,52.5V31.5L54,21Z" />
+    <!-- Inner Blue-Purple Shield Core -->
+    <path android:pathData="M54,26.2L73,34.5V52.2C73,65.7 64.9,76.5 54,81.2C43.1,76.5 35,65.7 35,52.2V34.5L54,26.2Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="73"
+                android:endY="81"
+                android:startX="35"
+                android:startY="26"
+                android:type="linear">
+                <item
+                    android:color="#3B82F6"
+                    android:offset="0" />
+                <item
+                    android:color="#7C3AED"
+                    android:offset="1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Crisp White Geometric Tunnel Arc + Core Node -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M43.5,52C43.5,46.2 48.2,41.5 54,41.5C59.8,41.5 64.5,46.2 64.5,52C64.5,57.8 59.8,62.5 54,62.5"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="4.2" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,52m-4.5,0a4.5,4.5 0,1 1,9 0a4.5,4.5 0,1 1,-9 0" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,56.5V67"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="4.2" />
+</vector>

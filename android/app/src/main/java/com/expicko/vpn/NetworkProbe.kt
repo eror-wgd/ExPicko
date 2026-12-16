@@ -13,6 +13,9 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 object NetworkProbe {
@@ -25,6 +28,7 @@ object NetworkProbe {
         .build()
 
     private val xrayPingSemaphore = java.util.concurrent.Semaphore(2)
+    private val dnsPingExecutor = Executors.newCachedThreadPool()
 
     fun ensureXrayInit(context: Context) {
         if (xrayInited) return
@@ -71,22 +75,79 @@ object NetworkProbe {
                     out.put("usedDnsFallback", false)
                 }
                 protocol == "DNS" -> {
-                    val (dnsHost, dnsPort) = parseHostPort(req.optString("dnsPrimary"), host, port.takeIf { it > 0 } ?: 53)
-                    val ms = pingUdpDns(dnsHost, dnsPort) ?: pingTcp(dnsHost, dnsPort, 2200)
-                    out.put("ok", ms != null)
-                    out.put("latencyMs", ms ?: JSONObject.NULL)
-                    out.put("usedDnsFallback", false)
+                    val rawEndpoints = mutableListOf<String>()
+                    val arr = req.optJSONArray("dnsEndpoints")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val item = arr.optString(i).trim()
+                            if (item.isNotEmpty() && item !in rawEndpoints) rawEndpoints.add(item)
+                        }
+                    }
+                    for (field in listOf("dnsPrimary", "dnsSecondary", "dnsPrimaryIpv6", "dnsSecondaryIpv6")) {
+                        val v = req.optString(field).trim()
+                        if (v.isNotEmpty() && v !in rawEndpoints) rawEndpoints.add(v)
+                    }
+                    if (rawEndpoints.isEmpty() && host.isNotBlank()) {
+                        rawEndpoints.add("$host:${port.takeIf { it > 0 } ?: 53}")
+                    }
+
+                    val parsedEndpoints = rawEndpoints.map {
+                        it to parseHostPort(it, host.ifBlank { "9.9.9.9" }, port.takeIf { p -> p > 0 } ?: 53)
+                    }
+
+                    if (parsedEndpoints.isEmpty()) {
+                        out.put("ok", false)
+                        out.put("latencyMs", JSONObject.NULL)
+                        out.put("usedDnsFallback", false)
+                    } else {
+                        val latencies = Collections.synchronizedList(mutableListOf<Long>())
+                        val latch = CountDownLatch(parsedEndpoints.size)
+                        for ((_, hp) in parsedEndpoints) {
+                            dnsPingExecutor.execute {
+                                try {
+                                    val ms = pingUdpDns(hp.first, hp.second) ?: pingTcp(hp.first, hp.second, 2000)
+                                    if (ms != null) latencies.add(ms)
+                                } finally {
+                                    latch.countDown()
+                                }
+                            }
+                        }
+                        latch.await(2700, TimeUnit.MILLISECONDS)
+                        val bestMs = latencies.minOrNull()
+                        out.put("ok", bestMs != null)
+                        out.put("latencyMs", bestMs ?: JSONObject.NULL)
+                        out.put("usedDnsFallback", false)
+                    }
                 }
                 protocol == "WireGuard" -> {
-                    val epMs = pingTcp(host, port.takeIf { it > 0 } ?: 51820, 1800)
+                    val epMs = if (host.isNotBlank() && host != "127.0.0.1") {
+                        pingTcp(host, port.takeIf { it > 0 } ?: 51820, 1800)
+                    } else null
                     if (epMs != null) {
                         out.put("ok", true)
                         out.put("latencyMs", epMs)
                         out.put("usedDnsFallback", false)
                     } else {
-                        val firstDns = req.optString("wgDns", "9.9.9.9").split(",")[0].trim()
-                        val (fbHost, fbPort) = parseHostPort(firstDns, "9.9.9.9", 53)
-                        val fbMs = pingUdpDns(fbHost, fbPort) ?: pingTcp(fbHost, fbPort, 2000)
+                        val dnsList = req.optString("wgDns", "9.9.9.9")
+                            .split(",")
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .ifEmpty { listOf("9.9.9.9") }
+                        val latencies = Collections.synchronizedList(mutableListOf<Long>())
+                        val latch = CountDownLatch(dnsList.size)
+                        for (ep in dnsList) {
+                            val (fbHost, fbPort) = parseHostPort(ep, "9.9.9.9", 53)
+                            dnsPingExecutor.execute {
+                                try {
+                                    val ms = pingUdpDns(fbHost, fbPort) ?: pingTcp(fbHost, fbPort, 2000)
+                                    if (ms != null) latencies.add(ms)
+                                } finally {
+                                    latch.countDown()
+                                }
+                            }
+                        }
+                        latch.await(2500, TimeUnit.MILLISECONDS)
+                        val fbMs = latencies.minOrNull()
                         out.put("ok", fbMs != null)
                         out.put("latencyMs", fbMs ?: JSONObject.NULL)
                         out.put("usedDnsFallback", fbMs != null)
@@ -146,6 +207,8 @@ object NetworkProbe {
                 } else {
                     out.put("ok", true)
                     out.put("content", resp.body?.string() ?: "")
+                    out.put("userinfo", resp.header("subscription-userinfo") ?: "")
+                    out.put("profileTitle", resp.header("profile-title") ?: "")
                 }
             }
             out.toString()
@@ -202,7 +265,6 @@ object NetworkProbe {
                 }
             }
 
-            // Fallback via ipwho.is for any unresolved IP
             for (ip in uniqueIps) {
                 if (ipToCountry.containsKey(ip)) continue
                 try {

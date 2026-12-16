@@ -1,11 +1,13 @@
 import {Check, Pencil, Plus, RefreshCw, Trash2, X} from 'lucide-react';
 import {useState} from 'react';
 import type {SubscriptionItem} from '../types/vpn.ts';
+import {formatSubscriptionMeta} from '../utils/formatters.ts';
 import type {TranslationDict} from '../utils/i18n.ts';
 import type {ThemePalette} from '../utils/themes.ts';
 
 interface SubscriptionsScreenProps {
   t: TranslationDict;
+  lang: string;
   theme: ThemePalette;
   subscriptions: SubscriptionItem[];
   onAddNew: () => void;
@@ -17,6 +19,7 @@ interface SubscriptionsScreenProps {
 
 export function SubscriptionsScreen({
   t,
+  lang,
   theme,
   subscriptions,
   onAddNew,
@@ -38,7 +41,7 @@ export function SubscriptionsScreen({
   };
 
   return (
-    <div className="p-4 sm:p-5 space-y-4 pb-24">
+    <div className="p-4 sm:p-5 space-y-4 pb-24 safe-top-pad">
       <div className="flex items-center justify-between gap-3">
         <h2 className="font-display font-bold text-lg text-slate-900 dark:text-slate-100">
           {t.navSubs}
@@ -77,6 +80,7 @@ export function SubscriptionsScreen({
         <div className="space-y-3">
           {subscriptions.map((sub) => {
             const isEditing = editingId === sub.id;
+            const meta = formatSubscriptionMeta(sub, lang);
             return (
               <div
                 key={sub.id}
@@ -120,7 +124,12 @@ export function SubscriptionsScreen({
                       <button
                         type="button"
                         onClick={() => {
-                          onUpdateSub(sub.id, editName.trim() || sub.name, editUrl.trim() || sub.url, editAuto);
+                          onUpdateSub(
+                            sub.id,
+                            editName.trim() || sub.name,
+                            editUrl.trim() || sub.url,
+                            editAuto
+                          );
                           setEditingId(null);
                         }}
                         className="min-h-[38px] px-4 rounded-xl text-xs font-semibold text-white flex items-center gap-1 cursor-pointer"
@@ -132,56 +141,104 @@ export function SubscriptionsScreen({
                     </div>
                   </div>
                 ) : (
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="font-display font-semibold text-sm text-slate-900 dark:text-slate-100 truncate">
-                        {sub.name}
+                  <>
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="font-display font-semibold text-sm text-slate-900 dark:text-slate-100 truncate">
+                          {sub.name}
+                        </div>
+                        <div
+                          dir="ltr"
+                          className="font-mono-num text-xs text-slate-500 dark:text-slate-400 truncate"
+                        >
+                          {sub.url}
+                        </div>
+                        <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                          <span className="font-mono-num">
+                            {sub.configCount} {lang === 'fa' ? 'سرور' : 'servers'}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            {t.subUpdated}:{' '}
+                            {sub.lastUpdated ? new Date(sub.lastUpdated).toLocaleTimeString() : '—'}
+                          </span>
+                        </div>
                       </div>
-                      <div
-                        dir="ltr"
-                        className="font-mono-num text-xs text-slate-500 dark:text-slate-400 truncate"
-                      >
-                        {sub.url}
-                      </div>
-                      <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-                        <span className="font-mono-num">{sub.configCount} configs</span>
-                        <span aria-hidden="true">·</span>
-                        <span>
-                          {t.subUpdated}:{' '}
-                          {sub.lastUpdated ? new Date(sub.lastUpdated).toLocaleTimeString() : '—'}
-                        </span>
+
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onRefreshSub(sub)}
+                          aria-label="Refresh"
+                          className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                        >
+                          <RefreshCw
+                            className={`w-4 h-4 ${sub.status === 'updating' ? 'animate-spin' : ''}`}
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => startEdit(sub)}
+                          aria-label={t.edit}
+                          className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                        >
+                          <Pencil className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteSub(sub.id)}
+                          aria-label={t.delete}
+                          className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-400 hover:bg-rose-500/10 hover:text-rose-600 cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-0.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => onRefreshSub(sub)}
-                        aria-label="Refresh"
-                        className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
-                      >
-                        <RefreshCw
-                          className={`w-4 h-4 ${sub.status === 'updating' ? 'animate-spin' : ''}`}
-                        />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => startEdit(sub)}
-                        aria-label={t.edit}
-                        className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
-                      >
-                        <Pencil className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteSub(sub.id)}
-                        aria-label={t.delete}
-                        className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-400 hover:bg-rose-500/10 hover:text-rose-600 cursor-pointer"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
+                    {/* Human-readable Traffic Usage & Remaining Time Stats */}
+                    {(meta.hasTraffic || meta.hasExpiry) && (
+                      <div className="theme-surface-alt rounded-xl p-3 space-y-2 border border-black/5 dark:border-white/6">
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                          <div>
+                            <div className="text-slate-500 dark:text-slate-400">{t.usedLabel}</div>
+                            <div className="font-mono-num font-semibold text-slate-900 dark:text-slate-100">
+                              {meta.usedText}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-slate-500 dark:text-slate-400">{t.remainingLabel}</div>
+                            <div className="font-mono-num font-semibold" style={{color: theme.connected}}>
+                              {meta.remainingText}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-slate-500 dark:text-slate-400">{t.totalLabel}</div>
+                            <div className="font-mono-num font-semibold text-slate-900 dark:text-slate-100">
+                              {meta.totalText}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-slate-500 dark:text-slate-400">{t.timeLeftLabel}</div>
+                            <div className="font-mono-num font-semibold text-slate-900 dark:text-slate-100">
+                              {meta.timeText}
+                            </div>
+                          </div>
+                        </div>
+
+                        {meta.usedPercent !== null && (
+                          <div className="h-1.5 w-full rounded-full bg-black/8 dark:bg-white/10 overflow-hidden">
+                            <div
+                              className="h-full rounded-full transition-all duration-300"
+                              style={{
+                                width: `${meta.usedPercent}%`,
+                                backgroundColor: meta.usedPercent > 85 ? '#E11D48' : theme.connected,
+                              }}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             );

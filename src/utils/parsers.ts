@@ -1,10 +1,31 @@
-import type {DnsData, VpnConfig, WireGuardData, WireGuardPeer} from '../types/vpn.ts';
-import {normalizeCountryCode} from './countries.ts';
+import type {DnsData, SubscriptionItem, VpnConfig, WireGuardData, WireGuardPeer} from '../types/vpn.ts';
+import {detectCountryFromNameOnly, normalizeCountryCode} from './countries.ts';
 import {deriveWireGuardPublicKey} from './cryptoWireguard.ts';
 
 export type ParseResult =
-  | {ok: true; configs: VpnConfig[]; needsDohName?: {dohUrl: string}; needsSubscriptionName?: {url: string}}
-  | {ok: false; error: 'INVALID_FORMAT'};
+  | {
+      ok: true;
+      configs: VpnConfig[];
+      needsDohName?: {dohUrl: string};
+      needsSubscriptionName?: {url: string};
+      skippedNoCountry?: number;
+      skippedInfoOnly?: number;
+    }
+  | {ok: false; error: 'INVALID_FORMAT' | 'MISSING_COUNTRY'};
+
+export interface SubscriptionMetaUpdate {
+  uploadBytes?: number;
+  downloadBytes?: number;
+  totalBytes?: number;
+  expireTimestamp?: number;
+}
+
+export interface SubscriptionParseResult {
+  configs: VpnConfig[];
+  meta: SubscriptionMetaUpdate;
+  skippedNoCountry: number;
+  infoOnlyCount: number;
+}
 
 function makeId(): string {
   return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
@@ -14,7 +35,6 @@ export function normalizeDnsEndpoint(raw: string, forceIpv6 = false): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
 
-  // Bracketed IPv6 e.g. [2620:fe::fe]:53 or [2620:fe::fe]53 or [2620:fe::fe]
   const bracketMatch = trimmed.match(/^\[([^\]]+)\](?::?(\d{1,5}))?$/);
   if (bracketMatch) {
     const ip = bracketMatch[1].trim();
@@ -23,13 +43,11 @@ export function normalizeDnsEndpoint(raw: string, forceIpv6 = false): string {
     return `[${ip}]:${validPort}`;
   }
 
-  // Bare IPv6 without brackets (contains >= 2 colons)
   const colonCount = (trimmed.match(/:/g) || []).length;
   if (colonCount >= 2 || forceIpv6) {
     return `[${trimmed}]:53`;
   }
 
-  // IPv4 or domain with optional :port
   const parts = trimmed.split(':');
   if (parts.length === 2 && /^\d{1,5}$/.test(parts[1].trim())) {
     const port = parseInt(parts[1].trim(), 10);
@@ -69,6 +87,7 @@ export function serializeWireGuardConfig(countryCode: string, secret: boolean, w
   if (wg.mtu && wg.mtu > 0) lines.push(`MTU = ${wg.mtu}`);
 
   for (const peer of wg.peers) {
+    if (!peer.publicKey.trim()) continue;
     lines.push('');
     lines.push('[Peer]');
     lines.push(`PublicKey = ${peer.publicKey}`);
@@ -146,9 +165,9 @@ export function parseWireGuardText(text: string, customName?: string): ParseResu
   let nameFromComment = '';
 
   const flushPeer = () => {
-    if (currentPeer && (currentPeer.publicKey || currentPeer.endpoint)) {
+    if (currentPeer && currentPeer.publicKey?.trim()) {
       peers.push({
-        publicKey: currentPeer.publicKey || '',
+        publicKey: currentPeer.publicKey.trim(),
         presharedKey: currentPeer.presharedKey,
         endpoint: currentPeer.endpoint || '',
         allowedIPs: currentPeer.allowedIPs || '0.0.0.0/0, ::/0',
@@ -206,14 +225,22 @@ export function parseWireGuardText(text: string, customName?: string): ParseResu
   }
   flushPeer();
 
-  if (!privateKey || peers.length === 0 || !peers[0].publicKey) {
+  // Support 0 peers, 1 peer, or multiple peers as long as PrivateKey is present
+  if (!privateKey) {
     return {ok: false, error: 'INVALID_FORMAT'};
   }
 
-  const firstEndpoint = peers[0].endpoint || '';
+  const firstDns = (dns || '9.9.9.9').split(',')[0].trim();
+  const {host: dnsHost, port: dnsPort} = extractHostPortFromDns(normalizeDnsEndpoint(firstDns));
+
+  const firstEndpoint = peers[0]?.endpoint || '';
   const epMatch = firstEndpoint.match(/^(\[[^\]]+\]|[^:]+):(\d+)$/);
-  const host = epMatch ? epMatch[1].replace(/^\[|\]$/g, '') : firstEndpoint || '127.0.0.1';
-  const port = epMatch ? parseInt(epMatch[2], 10) || 51820 : 51820;
+  const host = firstEndpoint
+    ? epMatch
+      ? epMatch[1].replace(/^\[|\]$/g, '')
+      : firstEndpoint
+    : dnsHost;
+  const port = firstEndpoint ? (epMatch ? parseInt(epMatch[2], 10) || 51820 : 51820) : dnsPort;
 
   const wgData: WireGuardData = {
     privateKey,
@@ -329,44 +356,171 @@ function safeDecodeBase64(input: string): string | null {
   }
 }
 
-export function parseV2rayUri(line: string, subscriptionId?: string, subscriptionName?: string): VpnConfig | null {
+export function isSubscriptionInfoConfig(name: string, host: string): boolean {
+  const cleanHost = host.replace(/^\[|\]$/g, '').trim().toLowerCase();
+  if (
+    cleanHost === '127.0.0.1' ||
+    cleanHost === '0.0.0.0' ||
+    cleanHost === '::1' ||
+    cleanHost === '::' ||
+    cleanHost === 'localhost'
+  ) {
+    return true;
+  }
+
+  const lower = name.toLowerCase();
+  const hasInfoWord =
+    /(?:حجم|ترافیک|باقیمانده|باقی\s*مانده|مصرف|انقضا|اعتبار|تاریخ|وضعیت|remaining|expire|expired|traffic|data\s*left|days?\s*left|upload|download|quota|📊|⏳|⌛|📅|⚠️)/i.test(
+      lower
+    );
+  const hasStatsUnit =
+    /(?:\b\d+(?:\.\d+)?\s*(?:gb|mb|tb|kb|گیگ|مگ|ترا|روز|ساعت|days?|hours?)\b|%|\d+\/\d+)/i.test(
+      lower
+    );
+
+  return hasInfoWord && (hasStatsUnit || /⚠️|📊|⏳|⌛|📅/.test(name));
+}
+
+function sizeToBytes(valStr: string, unitStr: string): number {
+  const val = parseFloat(valStr.replace(/,/g, '.'));
+  if (!Number.isFinite(val) || val < 0) return 0;
+  const u = unitStr.toLowerCase();
+  if (u.startsWith('t') || u.includes('ترا')) return Math.round(val * 1024 * 1024 * 1024 * 1024);
+  if (u.startsWith('g') || u.includes('گیگ')) return Math.round(val * 1024 * 1024 * 1024);
+  if (u.startsWith('m') || u.includes('مگ')) return Math.round(val * 1024 * 1024);
+  if (u.startsWith('k') || u.includes('کیل')) return Math.round(val * 1024);
+  return Math.round(val);
+}
+
+export function parseSubscriptionUserInfoHeader(header: string | undefined | null): SubscriptionMetaUpdate {
+  if (!header || !header.trim()) return {};
+  const out: SubscriptionMetaUpdate = {};
+  const pairs = header.split(';');
+  for (const pair of pairs) {
+    const [kRaw, vRaw] = pair.split('=');
+    if (!kRaw || vRaw === undefined) continue;
+    const key = kRaw.trim().toLowerCase();
+    const num = Number(vRaw.trim());
+    if (!Number.isFinite(num) || num < 0) continue;
+    if (key === 'upload') out.uploadBytes = num;
+    else if (key === 'download') out.downloadBytes = num;
+    else if (key === 'total') out.totalBytes = num;
+    else if (key === 'expire') {
+      out.expireTimestamp = num > 10_000_000_000 ? Math.floor(num / 1000) : Math.floor(num);
+    }
+  }
+  return out;
+}
+
+function extractQuotaFromInfoRemarks(remarks: string[]): SubscriptionMetaUpdate {
+  const meta: SubscriptionMetaUpdate = {};
+  for (const raw of remarks) {
+    const text = raw.replace(/\s+/g, ' ').trim();
+    if (!text) continue;
+
+    // Pattern like "12.5 GB / 50 GB" or "12.5/50 GB"
+    const slashTraffic = text.match(
+      /(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|گیگابایت|گیگ|مگابایت|مگ|ترابایت)?\s*(?:\/|از|of)\s*(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|گیگابایت|گیگ|مگابایت|مگ|ترابایت)/i
+    );
+    if (slashTraffic) {
+      const unitA = slashTraffic[2] || slashTraffic[4];
+      const usedOrRem = sizeToBytes(slashTraffic[1], unitA);
+      const total = sizeToBytes(slashTraffic[3], slashTraffic[4]);
+      if (total > 0) meta.totalBytes = total;
+      if (/باقی|مانده|rem|left/i.test(text)) {
+        if (total > 0 && usedOrRem <= total) {
+          meta.downloadBytes = total - usedOrRem;
+          meta.uploadBytes = 0;
+        }
+      } else {
+        meta.downloadBytes = usedOrRem;
+        meta.uploadBytes = 0;
+      }
+    } else {
+      // Standalone labeled remaining/used/total
+      const remMatch = text.match(
+        /(?:باقی[\s‌]*مانده|مانده|remaining|left)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|گیگابایت|گیگ|مگابایت|مگ|ترابایت)/i
+      );
+      const usedMatch = text.match(
+        /(?:مصرف[\s‌]*شده|مصرف|used|usage)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|گیگابایت|گیگ|مگابایت|مگ|ترابایت)/i
+      );
+      const totalMatch = text.match(
+        /(?:کل|حجم\s*کل|total)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|گیگابایت|گیگ|مگابایت|مگ|ترابایت)/i
+      );
+      if (usedMatch) {
+        meta.downloadBytes = sizeToBytes(usedMatch[1], usedMatch[2]);
+        meta.uploadBytes = 0;
+      }
+      if (totalMatch) {
+        meta.totalBytes = sizeToBytes(totalMatch[1], totalMatch[2]);
+      }
+      if (remMatch) {
+        const remBytes = sizeToBytes(remMatch[1], remMatch[2]);
+        if (meta.totalBytes && meta.totalBytes >= remBytes) {
+          meta.downloadBytes = meta.totalBytes - remBytes;
+          meta.uploadBytes = 0;
+        } else if (!meta.totalBytes && meta.downloadBytes !== undefined) {
+          meta.totalBytes = meta.downloadBytes + remBytes;
+        } else if (!meta.totalBytes) {
+          meta.totalBytes = remBytes;
+          meta.downloadBytes = 0;
+          meta.uploadBytes = 0;
+        }
+      }
+    }
+
+    // Remaining time patterns: "25 روز" / "25 days" / "14 ساعت"
+    const daysMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:روز|days?|d\b)/i);
+    if (daysMatch && meta.expireTimestamp === undefined) {
+      const days = parseFloat(daysMatch[1]);
+      if (Number.isFinite(days)) {
+        meta.expireTimestamp = Math.floor(Date.now() / 1000 + days * 86400);
+      }
+    } else {
+      const hoursMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:ساعت|hours?|h\b)/i);
+      if (hoursMatch && meta.expireTimestamp === undefined) {
+        const hours = parseFloat(hoursMatch[1]);
+        if (Number.isFinite(hours)) {
+          meta.expireTimestamp = Math.floor(Date.now() / 1000 + hours * 3600);
+        }
+      }
+    }
+
+    // Unlimited markers
+    if (/نامحدود|unlimited|∞/i.test(text)) {
+      if (meta.totalBytes === undefined && /حجم|ترافیک|traffic|data/i.test(text)) {
+        meta.totalBytes = 0;
+      }
+      if (meta.expireTimestamp === undefined && /زمان|روز|تاریخ|انقضا|expire|time/i.test(text)) {
+        meta.expireTimestamp = 0;
+      }
+    }
+  }
+  return meta;
+}
+
+export function parseV2rayUri(
+  line: string,
+  subscriptionId?: string,
+  subscriptionName?: string
+): VpnConfig | null {
   const trimmed = line.trim();
   if (!trimmed) return null;
 
   try {
-    if (trimmed.startsWith('vless://')) {
+    if (trimmed.startsWith('vless://') || trimmed.startsWith('trojan://')) {
+      const protocol = trimmed.startsWith('vless://') ? 'VLESS' : 'Trojan';
       const url = new URL(trimmed);
       const host = url.hostname.replace(/^\[|\]$/g, '');
       const port = parseInt(url.port || '443', 10) || 443;
       const remark = decodeURIComponent(url.hash.replace(/^#/, '')).trim() || `${host}:${port}`;
+      const countryCode = detectCountryFromNameOnly(remark);
       return {
         id: makeId(),
         name: remark,
-        protocol: 'VLESS',
+        protocol,
         category: 'v2ray',
-        countryCode: 'ZZ',
-        countryVerifiedByIp: false,
-        secret: false,
-        subscriptionId,
-        subscriptionName,
-        host,
-        port,
-        rawContent: trimmed,
-        createdAt: Date.now(),
-      };
-    }
-
-    if (trimmed.startsWith('trojan://')) {
-      const url = new URL(trimmed);
-      const host = url.hostname.replace(/^\[|\]$/g, '');
-      const port = parseInt(url.port || '443', 10) || 443;
-      const remark = decodeURIComponent(url.hash.replace(/^#/, '')).trim() || `${host}:${port}`;
-      return {
-        id: makeId(),
-        name: remark,
-        protocol: 'Trojan',
-        category: 'v2ray',
-        countryCode: 'ZZ',
+        countryCode,
         countryVerifiedByIp: false,
         secret: false,
         subscriptionId,
@@ -387,12 +541,13 @@ export function parseV2rayUri(line: string, subscriptionId?: string, subscriptio
       const port = typeof obj.port === 'number' ? obj.port : parseInt(String(obj.port || '443'), 10) || 443;
       if (!host) return null;
       const remark = (obj.ps || '').trim() || `${host}:${port}`;
+      const countryCode = detectCountryFromNameOnly(remark);
       return {
         id: makeId(),
         name: remark,
         protocol: 'VMess',
         category: 'v2ray',
-        countryCode: 'ZZ',
+        countryCode,
         countryVerifiedByIp: false,
         secret: false,
         subscriptionId,
@@ -485,7 +640,6 @@ export function extractJsonConfigMetadata(
   let host = '';
   let port = 443;
 
-  // Prefer non-loopback real proxy outbounds (vless, vmess, trojan, shadowsocks, wireguard, etc.)
   for (const ob of outbounds) {
     const proto = String(ob.protocol || '').toLowerCase();
     if (ignoredProtos.has(proto)) continue;
@@ -497,7 +651,6 @@ export function extractJsonConfigMetadata(
     }
   }
 
-  // Fallback to any outbound endpoint if none was non-loopback
   if (!host) {
     for (const ob of outbounds) {
       const proto = String(ob.protocol || '').toLowerCase();
@@ -548,6 +701,11 @@ export function parseJsonConfigText(
       ? customName?.trim() || meta.remark || `JSON ${meta.host}`
       : meta.remark || customName?.trim() || `JSON ${meta.host}`;
 
+    const countryCode = detectCountryFromNameOnly(remark);
+    if (countryCode === 'ZZ' && !isSubscriptionInfoConfig(remark, meta.host)) {
+      return {ok: false, error: 'MISSING_COUNTRY'};
+    }
+
     return {
       ok: true,
       configs: [
@@ -556,7 +714,7 @@ export function parseJsonConfigText(
           name: remark,
           protocol: 'Json',
           category: 'json',
-          countryCode: 'ZZ',
+          countryCode,
           countryVerifiedByIp: false,
           secret: false,
           subscriptionId,
@@ -597,30 +755,73 @@ export function looksLikeDohUrl(urlStr: string): boolean {
 export function parseSubscriptionPayload(
   payload: string,
   subscriptionId: string,
-  subscriptionName: string
-): VpnConfig[] {
+  subscriptionName: string,
+  userinfoHeader?: string
+): SubscriptionParseResult {
   const trimmed = payload.trim();
-  if (!trimmed) return [];
+  const headerMeta = parseSubscriptionUserInfoHeader(userinfoHeader);
+  if (!trimmed) {
+    return {configs: [], meta: headerMeta, skippedNoCountry: 0, infoOnlyCount: 0};
+  }
+
+  const infoRemarks: string[] = [];
+  const results: VpnConfig[] = [];
+  let skippedNoCountry = 0;
 
   // Try JSON array or single JSON config first
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
     try {
       const parsed = JSON.parse(trimmed);
       if (Array.isArray(parsed)) {
-        const list: VpnConfig[] = [];
-        parsed.forEach((item, idx) => {
+        for (const item of parsed) {
+          if (!item || typeof item !== 'object') continue;
+          const rawObj = item as Record<string, unknown>;
+          const jMeta = extractJsonConfigMetadata(rawObj);
+          const candidateName = jMeta.remark || '';
+          if (isSubscriptionInfoConfig(candidateName, jMeta.host)) {
+            infoRemarks.push(candidateName);
+            continue;
+          }
           const res = parseJsonConfigText(
             JSON.stringify(item),
-            `${subscriptionName} #${idx + 1}`,
+            undefined,
             subscriptionId,
             subscriptionName
           );
-          if (res.ok) list.push(...res.configs);
-        });
-        if (list.length > 0) return list;
-      } else {
-        const res = parseJsonConfigText(trimmed, subscriptionName, subscriptionId, subscriptionName);
-        if (res.ok) return res.configs;
+          if (res.ok && res.configs.length > 0) {
+            results.push(...res.configs);
+          } else {
+            skippedNoCountry++;
+          }
+        }
+        const remarkMeta = extractQuotaFromInfoRemarks(infoRemarks);
+        return {
+          configs: results,
+          meta: {...remarkMeta, ...headerMeta},
+          skippedNoCountry,
+          infoOnlyCount: infoRemarks.length,
+        };
+      } else if (typeof parsed === 'object') {
+        const jMeta = extractJsonConfigMetadata(parsed as Record<string, unknown>);
+        const candidateName = jMeta.remark || '';
+        if (isSubscriptionInfoConfig(candidateName, jMeta.host)) {
+          infoRemarks.push(candidateName);
+          return {
+            configs: [],
+            meta: {...extractQuotaFromInfoRemarks(infoRemarks), ...headerMeta},
+            skippedNoCountry: 0,
+            infoOnlyCount: 1,
+          };
+        }
+        const res = parseJsonConfigText(trimmed, undefined, subscriptionId, subscriptionName);
+        if (res.ok) {
+          return {
+            configs: res.configs,
+            meta: headerMeta,
+            skippedNoCountry: 0,
+            infoOnlyCount: 0,
+          };
+        }
       }
     } catch {}
   }
@@ -639,25 +840,41 @@ export function parseSubscriptionPayload(
   }
 
   const lines = decodedText.split(/\r?\n/);
-  const results: VpnConfig[] = [];
 
   for (const line of lines) {
     const item = line.trim();
     if (!item) continue;
     if (item.startsWith('vless://') || item.startsWith('vmess://') || item.startsWith('trojan://')) {
       const cfg = parseV2rayUri(item, subscriptionId, subscriptionName);
-      if (cfg) results.push(cfg);
+      if (!cfg) continue;
+
+      if (isSubscriptionInfoConfig(cfg.name, cfg.host)) {
+        infoRemarks.push(cfg.name);
+        continue;
+      }
+
+      if (cfg.countryCode === 'ZZ') {
+        skippedNoCountry++;
+        continue;
+      }
+
+      results.push(cfg);
     }
   }
 
-  return results;
+  const remarkMeta = extractQuotaFromInfoRemarks(infoRemarks);
+  return {
+    configs: results,
+    meta: {...remarkMeta, ...headerMeta},
+    skippedNoCountry,
+    infoOnlyCount: infoRemarks.length,
+  };
 }
 
 export function autoParseClipboardOrFile(rawInput: string, fileName?: string): ParseResult {
   const trimmed = rawInput.trim();
   if (!trimmed) return {ok: false, error: 'INVALID_FORMAT'};
 
-  // Strip extension from filename if provided (keeps Persian/Unicode/numbers/symbols intact!)
   const cleanFileName = fileName ? fileName.replace(/\.[^/.]+$/, '') : undefined;
 
   // 1. WireGuard (.conf or contains [Interface] / [Peer])
@@ -672,7 +889,11 @@ export function autoParseClipboardOrFile(rawInput: string, fileName?: string): P
   // 2. DNS Changer (.txt or Primary: / Secondary: fields)
   if (
     /^(?:Primary|Secondary|PrimaryIPV6|SecondaryIPV6)\s*:/im.test(trimmed) ||
-    (fileName && fileName.toLowerCase().endsWith('.txt') && !trimmed.includes('vless://') && !trimmed.includes('vmess://') && !trimmed.includes('trojan://'))
+    (fileName &&
+      fileName.toLowerCase().endsWith('.txt') &&
+      !trimmed.includes('vless://') &&
+      !trimmed.includes('vmess://') &&
+      !trimmed.includes('trojan://'))
   ) {
     return parseDnsText(trimmed, cleanFileName);
   }
@@ -705,13 +926,40 @@ export function autoParseClipboardOrFile(rawInput: string, fileName?: string): P
 
   const lines = textToScan.split(/\r?\n/);
   const v2Configs: VpnConfig[] = [];
+  let sawValidSyntax = false;
+  let skippedNoCountry = 0;
+
   for (const line of lines) {
     const cfg = parseV2rayUri(line.trim());
-    if (cfg) v2Configs.push(cfg);
+    if (!cfg) continue;
+    sawValidSyntax = true;
+    if (isSubscriptionInfoConfig(cfg.name, cfg.host)) {
+      continue;
+    }
+    if (cfg.countryCode === 'ZZ') {
+      skippedNoCountry++;
+      continue;
+    }
+    v2Configs.push(cfg);
   }
+
   if (v2Configs.length > 0) {
-    return {ok: true, configs: v2Configs};
+    return {ok: true, configs: v2Configs, skippedNoCountry};
+  }
+  if (sawValidSyntax && skippedNoCountry > 0) {
+    return {ok: false, error: 'MISSING_COUNTRY'};
   }
 
   return {ok: false, error: 'INVALID_FORMAT'};
+}
+
+export function applyCountryFromName(cfg: VpnConfig): VpnConfig {
+  if (cfg.category !== 'v2ray' && cfg.category !== 'json') return cfg;
+  const detected = detectCountryFromNameOnly(cfg.name);
+  return {
+    ...cfg,
+    countryCode: detected,
+    countryVerifiedByIp: false,
+    countryVerifiedByExitIp: false,
+  };
 }

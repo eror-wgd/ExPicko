@@ -8,10 +8,12 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -23,6 +25,9 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.WebViewAssetLoader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +44,8 @@ class MainActivity : AppCompatActivity() {
     private var pendingVpnPayload: String? = null
     private var pendingExportContent: String? = null
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
+    private var safeTopDp = 0f
+    private var safeBottomDp = 0f
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -108,6 +115,17 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // Fullscreen edge-to-edge layout across notches & gesture navigation bars
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        @Suppress("DEPRECATION")
+        window.statusBarColor = Color.TRANSPARENT
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED
@@ -118,6 +136,15 @@ class MainActivity : AppCompatActivity() {
 
         webView = WebView(this)
         setContentView(webView)
+
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        ViewCompat.setOnApplyWindowInsetsListener(webView) { _, insets ->
+            val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            safeTopDp = sysBars.top / density
+            safeBottomDp = sysBars.bottom / density
+            pushSafeAreaToWebView()
+            insets
+        }
 
         val assetLoader = WebViewAssetLoader.Builder()
             .addPathHandler("/", object : WebViewAssetLoader.PathHandler {
@@ -173,6 +200,11 @@ class MainActivity : AppCompatActivity() {
             ): WebResourceResponse? {
                 return assetLoader.shouldInterceptRequest(request.url)
             }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                pushSafeAreaToWebView()
+            }
         }
 
         webView.webChromeClient = object : WebChromeClient() {
@@ -214,6 +246,17 @@ class MainActivity : AppCompatActivity() {
         })
 
         webView.loadUrl("https://appassets.androidplatform.net/index.html")
+    }
+
+    private fun pushSafeAreaToWebView() {
+        val topPx = safeTopDp.toInt()
+        val bottomPx = safeBottomDp.toInt()
+        webView.post {
+            webView.evaluateJavascript(
+                "document.documentElement.style.setProperty('--safe-top','${topPx}px');document.documentElement.style.setProperty('--safe-bottom','${bottomPx}px');",
+                null
+            )
+        }
     }
 
     override fun onDestroy() {

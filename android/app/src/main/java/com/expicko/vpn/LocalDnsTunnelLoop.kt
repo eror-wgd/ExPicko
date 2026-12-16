@@ -24,15 +24,19 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.UnknownHostException
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.SocketFactory
 
 /**
  * Packet-level IPv4 + IPv6 UDP DNS forwarder over Android VpnService TUN.
  * Supports:
  * 1) DoH (RFC 8484 POST + GET fallback over VpnService-protected HTTPS socket with bootstrap DNS)
- * 2) Plain UDP DNS Changer (primary + secondary IPv4/IPv6 endpoints with custom port, protected UDP socket)
+ * 2) Plain UDP DNS Changer querying ALL configured IPv4 + IPv6 endpoints concurrently in parallel
  */
 class LocalDnsTunnelLoop(
     private val vpnService: VpnService,
@@ -42,6 +46,7 @@ class LocalDnsTunnelLoop(
     private val dnsServers: List<Pair<String, Int>>
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val dnsExecutor = Executors.newCachedThreadPool()
     private var readJob: Job? = null
     val rxBytes = AtomicLong(0L)
     val txBytes = AtomicLong(0L)
@@ -99,9 +104,6 @@ class LocalDnsTunnelLoop(
         .writeTimeout(6, TimeUnit.SECONDS)
         .build()
 
-    /**
-     * Verifies that the configured DoH or DNS server actually answers a real wire-format DNS query.
-     */
     fun probeConnection(): Boolean {
         val testQuery = byteArrayOf(
             0x2a, 0x4b, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -112,7 +114,7 @@ class LocalDnsTunnelLoop(
         val resp = if (mode == "DOH" && !dohUrl.isNullOrBlank()) {
             forwardOverDoh(dohUrl, testQuery)
         } else {
-            forwardOverUdp(testQuery)
+            forwardOverUdpParallel(testQuery)
         }
         return if (resp != null && resp.size >= 12) {
             rxBytes.addAndGet(resp.size.toLong())
@@ -168,7 +170,7 @@ class LocalDnsTunnelLoop(
                     }
                 } else if (version == 6 && len >= 48) {
                     val nextHeader = packet[6].toInt() and 0xFF
-                    if (nextHeader != 17) continue // Direct UDP only
+                    if (nextHeader != 17) continue
 
                     val dstPort = ((packet[42].toInt() and 0xFF) shl 8) or (packet[43].toInt() and 0xFF)
                     if (dstPort != 53) continue
@@ -200,18 +202,21 @@ class LocalDnsTunnelLoop(
         readJob?.cancel()
         readJob = null
         scope.cancel()
+        try {
+            dnsExecutor.shutdownNow()
+        } catch (_: Exception) {
+        }
     }
 
     private fun resolveDnsWire(dnsQuery: ByteArray): ByteArray? {
         return if (mode == "DOH" && !dohUrl.isNullOrBlank()) {
             forwardOverDoh(dohUrl, dnsQuery)
         } else {
-            forwardOverUdp(dnsQuery)
+            forwardOverUdpParallel(dnsQuery)
         }
     }
 
     private fun forwardOverDoh(url: String, query: ByteArray): ByteArray? {
-        // Primary RFC 8484 POST
         try {
             val req = Request.Builder()
                 .url(url)
@@ -227,7 +232,6 @@ class LocalDnsTunnelLoop(
         } catch (_: Exception) {
         }
 
-        // Fallback RFC 8484 GET ?dns=<base64url>
         return try {
             val b64 = Base64.encodeToString(query, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
             val sep = if (url.contains('?')) "&" else "?"
@@ -246,33 +250,99 @@ class LocalDnsTunnelLoop(
         }
     }
 
-    private fun forwardOverUdp(query: ByteArray): ByteArray? {
-        for ((host, port) in dnsServers) {
-            var socket: DatagramSocket? = null
-            try {
-                socket = DatagramSocket()
-                vpnService.protect(socket)
-                socket.soTimeout = 3000
-                val addr = InetAddress.getByName(host)
-                val reqPacket = DatagramPacket(query, query.size, addr, port)
-                socket.send(reqPacket)
+    /**
+     * Sends DNS queries simultaneously to ALL configured IPv4 + IPv6 endpoints in parallel
+     * and returns the fastest valid response.
+     */
+    private fun forwardOverUdpParallel(query: ByteArray): ByteArray? {
+        if (dnsServers.isEmpty()) return null
+        if (dnsServers.size == 1) {
+            return sendSingleUdpQuery(dnsServers[0].first, dnsServers[0].second, query)
+        }
 
-                val respBuf = ByteArray(4096)
-                val respPacket = DatagramPacket(respBuf, respBuf.size)
-                socket.receive(respPacket)
-                if (respPacket.length >= 12) {
-                    return respBuf.copyOf(respPacket.length)
+        val winner = AtomicReference<ByteArray?>(null)
+        val winnerLatch = CountDownLatch(1)
+        val completionLatch = CountDownLatch(dnsServers.size)
+        val sockets = Collections.synchronizedList(mutableListOf<DatagramSocket>())
+
+        for ((host, port) in dnsServers) {
+            try {
+                dnsExecutor.execute {
+                    var sock: DatagramSocket? = null
+                    try {
+                        sock = DatagramSocket()
+                        sockets.add(sock)
+                        vpnService.protect(sock)
+                        sock.soTimeout = 2800
+                        val addr = InetAddress.getByName(host)
+                        sock.send(DatagramPacket(query, query.size, addr, port))
+
+                        val respBuf = ByteArray(4096)
+                        val respPacket = DatagramPacket(respBuf, respBuf.size)
+                        sock.receive(respPacket)
+                        if (respPacket.length >= 12) {
+                            val bytes = respBuf.copyOf(respPacket.length)
+                            if (winner.compareAndSet(null, bytes)) {
+                                winnerLatch.countDown()
+                            }
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        try {
+                            sock?.close()
+                        } catch (_: Exception) {
+                        }
+                        completionLatch.countDown()
+                        if (completionLatch.count == 0L) {
+                            winnerLatch.countDown()
+                        }
+                    }
                 }
             } catch (_: Exception) {
-                // Try next fallback server
-            } finally {
-                try {
-                    socket?.close()
-                } catch (_: Exception) {
-                }
+                completionLatch.countDown()
             }
         }
-        return null
+
+        try {
+            winnerLatch.await(3000, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+        }
+
+        val result = winner.get()
+        if (result != null) {
+            synchronized(sockets) {
+                for (s in sockets) {
+                    try {
+                        s.close()
+                    } catch (_: Exception) {
+                    }
+                }
+                sockets.clear()
+            }
+        }
+        return result
+    }
+
+    private fun sendSingleUdpQuery(host: String, port: Int, query: ByteArray): ByteArray? {
+        var socket: DatagramSocket? = null
+        return try {
+            socket = DatagramSocket()
+            vpnService.protect(socket)
+            socket.soTimeout = 3000
+            val addr = InetAddress.getByName(host)
+            socket.send(DatagramPacket(query, query.size, addr, port))
+            val respBuf = ByteArray(4096)
+            val respPacket = DatagramPacket(respBuf, respBuf.size)
+            socket.receive(respPacket)
+            if (respPacket.length >= 12) respBuf.copyOf(respPacket.length) else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            try {
+                socket?.close()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun resolveViaBootstrapUdp(hostname: String): List<InetAddress> {
@@ -289,8 +359,8 @@ class LocalDnsTunnelLoop(
             for (b in bytes) qBytes.add(b)
         }
         qBytes.add(0x00)
-        qBytes.add(0x00); qBytes.add(0x01) // Type A
-        qBytes.add(0x00); qBytes.add(0x01) // Class IN
+        qBytes.add(0x00); qBytes.add(0x01)
+        qBytes.add(0x00); qBytes.add(0x01)
         val query = qBytes.toByteArray()
 
         for (bootstrapIp in listOf("1.1.1.1", "9.9.9.9", "8.8.8.8")) {
@@ -440,14 +510,12 @@ class LocalDnsTunnelLoop(
         out[3] = 0x00
         out[4] = ((udpLen ushr 8) and 0xFF).toByte()
         out[5] = (udpLen and 0xFF).toByte()
-        out[6] = 17.toByte() // Next header: UDP
-        out[7] = 64.toByte() // Hop limit
+        out[6] = 17.toByte()
+        out[7] = 64.toByte()
 
-        // Swap Src IPv6 (8..23) and Dst IPv6 (24..39)
         System.arraycopy(reqPacket, 24, out, 8, 16)
         System.arraycopy(reqPacket, 8, out, 24, 16)
 
-        // UDP Header (swap src & dst ports)
         out[40] = reqPacket[42]
         out[41] = reqPacket[43]
         out[42] = reqPacket[40]
@@ -459,7 +527,6 @@ class LocalDnsTunnelLoop(
 
         System.arraycopy(payload, 0, out, 48, payload.size)
 
-        // Mandatory IPv6 UDP checksum with IPv6 pseudo-header
         var udpSum = 0
         for (i in 8 until 40 step 2) {
             udpSum += ((out[i].toInt() and 0xFF) shl 8) or (out[i + 1].toInt() and 0xFF)

@@ -221,18 +221,51 @@ async function startServer() {
 
   app.post('/api/ping', async (req, res) => {
     try {
-      const {host, port, mode, dohUrl, dnsFallbackHost, dnsFallbackPort} = req.body as {
+      const {host, port, mode, dohUrl, dnsFallbackHost, dnsFallbackPort, dnsEndpoints} = req.body as {
         host?: unknown;
         port?: unknown;
         mode?: unknown;
         dohUrl?: unknown;
         dnsFallbackHost?: unknown;
         dnsFallbackPort?: unknown;
+        dnsEndpoints?: unknown;
       };
 
       if (mode === 'doh' && typeof dohUrl === 'string') {
         const latencyMs = await dohPing(dohUrl.trim());
         res.json({ok: latencyMs !== null, latencyMs, usedDnsFallback: false});
+        return;
+      }
+
+      if (mode === 'dns') {
+        const list = Array.isArray(dnsEndpoints)
+          ? dnsEndpoints.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          : [];
+        if (list.length === 0 && typeof host === 'string' && host.trim()) {
+          const p = typeof port === 'number' && port >= 1 && port <= 65535 ? port : 53;
+          list.push(`${host.trim()}:${p}`);
+        }
+        const results = await Promise.all(
+          list.map(async (ep) => {
+            const bracket = ep.trim().match(/^\[([^\]]+)\](?::(\d+))?$/);
+            let h = ep.trim();
+            let p = 53;
+            if (bracket) {
+              h = bracket[1];
+              p = bracket[2] ? parseInt(bracket[2], 10) || 53 : 53;
+            } else if (ep.includes(':') && ep.indexOf(':') === ep.lastIndexOf(':')) {
+              const idx = ep.lastIndexOf(':');
+              h = ep.slice(0, idx);
+              p = parseInt(ep.slice(idx + 1), 10) || 53;
+            }
+            const udp = await udpDnsPing(h, p);
+            if (udp !== null) return udp;
+            return await tcpPing(h, p);
+          })
+        );
+        const valid = results.filter((ms): ms is number => typeof ms === 'number');
+        const latency = valid.length > 0 ? Math.min(...valid) : null;
+        res.json({ok: latency !== null, latencyMs: latency, usedDnsFallback: false});
         return;
       }
 
@@ -242,15 +275,6 @@ async function startServer() {
       }
 
       const numPort = typeof port === 'number' && port >= 1 && port <= 65535 ? port : 443;
-
-      if (mode === 'dns') {
-        let latency = await udpDnsPing(host.trim(), numPort);
-        if (latency === null) {
-          latency = await tcpPing(host.trim(), numPort);
-        }
-        res.json({ok: latency !== null, latencyMs: latency, usedDnsFallback: false});
-        return;
-      }
 
       if (mode === 'wireguard') {
         // Test WireGuard server endpoint; if unreachable, fall back to its DNS server as specified

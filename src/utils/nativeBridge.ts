@@ -117,6 +117,7 @@ export function nativeStartVpn(cfg: VpnConfig, settings: V2raySettings): void {
     name: cfg.name,
     protocol: cfg.protocol,
     category: cfg.category,
+    secret: cfg.secret,
     rawContent: cfg.rawContent,
     xrayJson,
     wireguard: cfg.wireguard || null,
@@ -157,6 +158,14 @@ export async function nativePing(
     if (cfg.category === 'v2ray' || cfg.category === 'json') {
       xrayJson = buildXrayConfigJson(cfg, settings);
     }
+    const dnsEndpoints = cfg.dns
+      ? [
+          cfg.dns.primary,
+          cfg.dns.secondary || '',
+          cfg.dns.primaryIpv6 || '',
+          cfg.dns.secondaryIpv6 || '',
+        ].filter(Boolean)
+      : [];
     const payload = {
       protocol: cfg.protocol,
       category: cfg.category,
@@ -164,7 +173,11 @@ export async function nativePing(
       port: cfg.port,
       dohUrl: cfg.dohUrl || cfg.rawContent,
       dnsPrimary: cfg.dns?.primary || '',
-      wgDns: cfg.wireguard?.dns || '1.1.1.1',
+      dnsSecondary: cfg.dns?.secondary || '',
+      dnsPrimaryIpv6: cfg.dns?.primaryIpv6 || '',
+      dnsSecondaryIpv6: cfg.dns?.secondaryIpv6 || '',
+      dnsEndpoints,
+      wgDns: cfg.wireguard?.dns || '9.9.9.9',
       xrayJson,
     };
     const resRaw = await invokeNativeAsync(
@@ -188,14 +201,14 @@ export async function nativePing(
 
 export async function nativeFetchSubscription(
   url: string
-): Promise<{ok: boolean; content?: string}> {
+): Promise<{ok: boolean; content?: string; userinfo?: string; profileTitle?: string}> {
   if (!window.ExPickoNative) return {ok: false};
   try {
     const raw = await invokeNativeAsync(
       (reqId) => window.ExPickoNative!.fetchSubscriptionAsync(reqId, url),
       15000
     );
-    return JSON.parse(raw) as {ok: boolean; content?: string};
+    return JSON.parse(raw) as {ok: boolean; content?: string; userinfo?: string; profileTitle?: string};
   } catch {
     return {ok: false};
   }

@@ -28,6 +28,7 @@ import {
   type NativeVpnEvent,
 } from './utils/nativeBridge.ts';
 import {
+  applyCountryFromName,
   extractHostPortFromDns,
   extractJsonConfigMetadata,
   parseSubscriptionPayload,
@@ -46,7 +47,30 @@ function readStorage<T>(key: string, fallback: T): T {
   }
 }
 
-// Auto-repair previously imported JSON remarks/hosts and clear stale GeoIP guesses on V2ray/JSON
+function getCurrentWeekKey(): string {
+  const now = new Date();
+  const sunday = new Date(now);
+  sunday.setHours(0, 0, 0, 0);
+  sunday.setDate(now.getDate() - now.getDay());
+  return `${sunday.getFullYear()}-${String(sunday.getMonth() + 1).padStart(2, '0')}-${String(
+    sunday.getDate()
+  ).padStart(2, '0')}`;
+}
+
+function loadWeeklySeconds(): {weekKey: string; seconds: number[]} {
+  const currentKey = getCurrentWeekKey();
+  const savedKey = readStorage<string>('expicko_weekly_key', '');
+  const savedSec = readStorage<number[]>('expicko_weekly_seconds', []);
+  if (savedKey === currentKey && Array.isArray(savedSec) && savedSec.length === 7) {
+    return {
+      weekKey: currentKey,
+      seconds: savedSec.map((n) => (typeof n === 'number' && n >= 0 ? n : 0)),
+    };
+  }
+  return {weekKey: currentKey, seconds: [0, 0, 0, 0, 0, 0, 0]};
+}
+
+// Auto-repair previously imported JSON remarks/hosts and detect country strictly from name/flag
 function loadAndRepairConfigs(): VpnConfig[] {
   const saved = readStorage<VpnConfig[]>('expicko_configs', []);
   return saved.map((cfg) => {
@@ -59,32 +83,19 @@ function loadAndRepairConfigs(): VpnConfig[] {
           cfg.name === cfg.subscriptionName ||
           cfg.name === 'JSON 127.0.0.1' ||
           !cfg.name.trim();
-        return {
+        const repaired: VpnConfig = {
           ...cfg,
           name: looksGenericName && meta.remark ? meta.remark : cfg.name,
-          host:
-            cfg.host === '127.0.0.1' || !cfg.host ? meta.host : cfg.host,
+          host: cfg.host === '127.0.0.1' || !cfg.host ? meta.host : cfg.host,
           port: cfg.port || meta.port,
-          countryCode: 'ZZ',
-          countryVerifiedByIp: false,
-          countryVerifiedByExitIp: false,
         };
+        return applyCountryFromName(repaired);
       } catch {
-        return {
-          ...cfg,
-          countryCode: 'ZZ',
-          countryVerifiedByIp: false,
-          countryVerifiedByExitIp: false,
-        };
+        return applyCountryFromName(cfg);
       }
     }
     if (cfg.category === 'v2ray') {
-      return {
-        ...cfg,
-        countryCode: 'ZZ',
-        countryVerifiedByIp: false,
-        countryVerifiedByExitIp: false,
-      };
+      return applyCountryFromName(cfg);
     }
     return cfg;
   });
@@ -113,6 +124,12 @@ export default function App() {
   const [countryOrder, setCountryOrder] = useState<string[]>(() =>
     readStorage('expicko_country_order', [])
   );
+  const [weeklyData, setWeeklyData] = useState<{weekKey: string; seconds: number[]}>(() =>
+    loadWeeklySeconds()
+  );
+
+  const [showSplash, setShowSplash] = useState(true);
+  const [splashFading, setSplashFading] = useState(false);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('home');
   const [desktopRightTab, setDesktopRightTab] = useState<'servers' | 'subs' | 'settings'>('servers');
@@ -176,6 +193,10 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('expicko_country_order', JSON.stringify(countryOrder));
   }, [countryOrder]);
+  useEffect(() => {
+    localStorage.setItem('expicko_weekly_key', JSON.stringify(weeklyData.weekKey));
+    localStorage.setItem('expicko_weekly_seconds', JSON.stringify(weeklyData.seconds));
+  }, [weeklyData]);
 
   // Sync dark class, RTL direction, and live CSS variables for BOTH Light and Dark mode themes
   useEffect(() => {
@@ -211,20 +232,35 @@ export default function App() {
     setSelectedConfigId((prevSelected) => prevSelected || incoming[0]?.id || null);
   }, []);
 
-  const fetchSubRaw = useCallback(async (url: string): Promise<string | null> => {
-    if (isNativeAndroid()) {
-      const res = await nativeFetchSubscription(url);
-      return res.ok ? res.content || '' : null;
-    }
-    const res = await fetch('/api/fetch-subscription', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({url}),
-    });
-    if (!res.ok) return null;
-    const data = (await res.json()) as {content?: string};
-    return data.content || '';
-  }, []);
+  const fetchSubRaw = useCallback(
+    async (
+      url: string
+    ): Promise<{content: string; userinfo?: string; profileTitle?: string} | null> => {
+      if (isNativeAndroid()) {
+        const res = await nativeFetchSubscription(url);
+        return res.ok
+          ? {content: res.content || '', userinfo: res.userinfo, profileTitle: res.profileTitle}
+          : null;
+      }
+      const res = await fetch('/api/fetch-subscription', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({url}),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        content?: string;
+        userinfo?: string;
+        profileTitle?: string;
+      };
+      return {
+        content: data.content || '',
+        userinfo: data.userinfo,
+        profileTitle: data.profileTitle,
+      };
+    },
+    []
+  );
 
   const refreshSubscription = useCallback(
     async (sub: SubscriptionItem) => {
@@ -232,15 +268,44 @@ export default function App() {
         prev.map((s) => (s.id === sub.id ? {...s, status: 'updating'} : s))
       );
       try {
-        const content = await fetchSubRaw(sub.url);
-        if (content === null) throw new Error('Fetch failed');
-        const parsed = parseSubscriptionPayload(content, sub.id, sub.name);
+        const fetched = await fetchSubRaw(sub.url);
+        if (fetched === null) throw new Error('Fetch failed');
+        const parsed = parseSubscriptionPayload(
+          fetched.content,
+          sub.id,
+          sub.name,
+          fetched.userinfo
+        );
 
-        setConfigs((prev) => [...prev.filter((c) => c.subscriptionId !== sub.id), ...parsed]);
+        setConfigs((prev) => [
+          ...prev.filter((c) => c.subscriptionId !== sub.id),
+          ...parsed.configs,
+        ]);
         setSubscriptions((prev) =>
           prev.map((s) =>
             s.id === sub.id
-              ? {...s, lastUpdated: Date.now(), configCount: parsed.length, status: 'ok'}
+              ? {
+                  ...s,
+                  lastUpdated: Date.now(),
+                  configCount: parsed.configs.length,
+                  status: 'ok',
+                  uploadBytes:
+                    parsed.meta.uploadBytes !== undefined
+                      ? parsed.meta.uploadBytes
+                      : s.uploadBytes,
+                  downloadBytes:
+                    parsed.meta.downloadBytes !== undefined
+                      ? parsed.meta.downloadBytes
+                      : s.downloadBytes,
+                  totalBytes:
+                    parsed.meta.totalBytes !== undefined
+                      ? parsed.meta.totalBytes
+                      : s.totalBytes,
+                  expireTimestamp:
+                    parsed.meta.expireTimestamp !== undefined
+                      ? parsed.meta.expireTimestamp
+                      : s.expireTimestamp,
+                }
               : s
           )
         );
@@ -256,14 +321,17 @@ export default function App() {
   const handleAddSubscription = useCallback(
     async (name: string, url: string) => {
       const id = `sub_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-      const content = await fetchSubRaw(url);
-      if (content === null) {
+      const fetched = await fetchSubRaw(url);
+      if (fetched === null) {
         showToast(t.invalidFormat, true);
         return;
       }
-      const parsed = parseSubscriptionPayload(content, id, name);
-      if (parsed.length === 0) {
-        showToast(t.invalidFormat, true);
+      const parsed = parseSubscriptionPayload(fetched.content, id, name, fetched.userinfo);
+      if (parsed.configs.length === 0) {
+        showToast(
+          parsed.skippedNoCountry > 0 ? t.missingCountryError : t.invalidFormat,
+          true
+        );
         return;
       }
 
@@ -272,28 +340,47 @@ export default function App() {
         name,
         url,
         lastUpdated: Date.now(),
-        configCount: parsed.length,
+        configCount: parsed.configs.length,
         autoUpdate: true,
         status: 'ok',
+        uploadBytes: parsed.meta.uploadBytes,
+        downloadBytes: parsed.meta.downloadBytes,
+        totalBytes: parsed.meta.totalBytes,
+        expireTimestamp: parsed.meta.expireTimestamp,
       };
       setSubscriptions((prev) => [...prev, newSub]);
-      handleAddConfigs(parsed);
-      showToast(`${t.importSuccess} (${parsed.length})`);
+      handleAddConfigs(parsed.configs);
+      showToast(`${t.importSuccess} (${parsed.configs.length})`);
     },
-    [fetchSubRaw, handleAddConfigs, showToast, t.importSuccess, t.invalidFormat]
+    [
+      fetchSubRaw,
+      handleAddConfigs,
+      showToast,
+      t.importSuccess,
+      t.invalidFormat,
+      t.missingCountryError,
+    ]
   );
 
-  // Auto-update subscriptions every time the app is launched
+  // ExpressVPN Splash screen + auto-update subscriptions on app launch
   const didAutoUpdateRef = useRef(false);
   useEffect(() => {
     if (didAutoUpdateRef.current) return;
     didAutoUpdateRef.current = true;
     const autoSubs = subscriptions.filter((s) => s.autoUpdate);
-    if (autoSubs.length > 0) {
-      autoSubs.forEach((sub) => {
-        void refreshSubscription(sub);
-      });
-    }
+    const minDelay = new Promise<void>((r) => window.setTimeout(r, 750));
+    const syncPromise =
+      autoSubs.length > 0
+        ? Promise.race([
+            Promise.allSettled(autoSubs.map((sub) => refreshSubscription(sub))),
+            new Promise<void>((r) => window.setTimeout(r, 2800)),
+          ])
+        : Promise.resolve();
+
+    void Promise.all([minDelay, syncPromise]).then(() => {
+      setSplashFading(true);
+      window.setTimeout(() => setShowSplash(false), 320);
+    });
   }, [subscriptions, refreshSubscription]);
 
   // Direct fast Ping (no Check-Host / no Exit-IP country probing)
@@ -315,7 +402,13 @@ export default function App() {
           if (cfg.protocol === 'DoH') {
             body = {mode: 'doh', dohUrl: cfg.dohUrl || cfg.rawContent};
           } else if (cfg.protocol === 'DNS') {
-            body = {mode: 'dns', host: cfg.host, port: cfg.port || 53};
+            const dnsEndpoints = [
+              cfg.dns?.primary,
+              cfg.dns?.secondary,
+              cfg.dns?.primaryIpv6,
+              cfg.dns?.secondaryIpv6,
+            ].filter((x): x is string => Boolean(x && x.trim()));
+            body = {mode: 'dns', host: cfg.host, port: cfg.port || 53, dnsEndpoints};
           } else if (cfg.protocol === 'WireGuard') {
             const firstDns = (cfg.wireguard?.dns || '1.1.1.1')
               .split(',')[0]
@@ -415,13 +508,11 @@ export default function App() {
   );
 
   const countryCount = useMemo(() => {
-    const wgDnsCountries = new Set(
+    return new Set(
       configs
-        .filter((c) => c.category === 'wireguard' || c.category === 'dns')
         .map((c) => c.countryCode)
-        .filter((cc) => cc && cc !== 'ZZ')
+        .filter((cc) => cc && cc !== 'ZZ' && cc !== 'DOH')
     ).size;
-    return wgDnsCountries || (configs.length > 0 ? 1 : 0);
   }, [configs]);
 
   const lastErrorTsRef = useRef<number>(0);
@@ -468,6 +559,21 @@ export default function App() {
       delete window.__expickoNativeEvent;
     };
   }, [showToast]);
+
+  // Weekly Time Protected tracker (real connected session duration per weekday)
+  useEffect(() => {
+    if (connection.status !== 'connected') return;
+    const timer = window.setInterval(() => {
+      const currentKey = getCurrentWeekKey();
+      const dayIdx = new Date().getDay();
+      setWeeklyData((prev) => {
+        const base = prev.weekKey === currentKey ? [...prev.seconds] : [0, 0, 0, 0, 0, 0, 0];
+        base[dayIdx] = (base[dayIdx] || 0) + 1;
+        return {weekKey: currentKey, seconds: base};
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [connection.status]);
 
   // Browser preview traffic ticker (only used outside Android APK)
   useEffect(() => {
@@ -630,9 +736,9 @@ export default function App() {
       style={{backgroundColor: 'var(--app-bg)'}}
       className="h-[100dvh] overflow-hidden lg:h-auto lg:min-h-screen lg:overflow-visible text-slate-900 dark:text-slate-100 transition-colors duration-200 flex flex-col"
     >
-      {/* Top Bar (Overlays ExpressVPN arch hero cleanly on mobile Home tab) */}
+      {/* Top Bar (Overlays ExpressVPN arch hero cleanly on mobile Home tab, respects Android safe top inset) */}
       <header
-        className={`z-30 h-14 px-4 sm:px-6 flex items-center justify-between gap-4 shrink-0 transition-colors duration-200 ${
+        className={`z-30 min-h-14 pt-[var(--safe-top)] lg:pt-0 px-4 sm:px-6 flex items-center justify-between gap-4 shrink-0 transition-colors duration-200 ${
           activeTab === 'home'
             ? 'absolute top-0 inset-x-0 lg:static bg-transparent border-b border-transparent text-white lg:border-b lg:theme-surface lg:text-slate-900 lg:dark:text-slate-100'
             : 'relative theme-surface border-b'
@@ -712,6 +818,7 @@ export default function App() {
             connection={connection}
             protocolFilter={protocolFilter}
             v2raySettings={v2raySettings}
+            weeklySeconds={weeklyData.seconds}
             configsCount={configs.length}
             countryCount={countryCount}
             isPingingSelected={selectedConfig ? pingingIds.has(selectedConfig.id) : false}
@@ -725,6 +832,10 @@ export default function App() {
             onOpenLocations={() => {
               setActiveTab('servers');
               setDesktopRightTab('servers');
+            }}
+            onOpenSettings={() => {
+              setActiveTab('settings');
+              setDesktopRightTab('settings');
             }}
           />
         </section>
@@ -756,10 +867,10 @@ export default function App() {
               countryOrder={countryOrder}
               pingingIds={pingingIds}
               isPingingAll={isPingingAll}
-              onChangeProtocol={setProtocolFilter}
               onReorderCountry={handleReorderCountry}
               onSelectConfig={handleSelectConfig}
               onPingConfig={pingSingleConfig}
+              onPingGroup={handlePingAll}
               onPingAll={handlePingAll}
               onEditConfig={(cfg) => {
                 if (cfg.secret) {
@@ -794,6 +905,7 @@ export default function App() {
           >
             <SubscriptionsScreen
               t={t}
+              lang={lang}
               theme={theme}
               subscriptions={subscriptions}
               onAddNew={() => {
@@ -846,8 +958,8 @@ export default function App() {
         </section>
       </main>
 
-      {/* Mobile Bottom Navigation Bar with smooth animated active indicator */}
-      <nav className="lg:hidden relative z-40 h-16 border-t theme-surface shrink-0 grid grid-cols-4 items-center">
+      {/* Mobile Bottom Navigation Bar with smooth animated active indicator + safe-area inset */}
+      <nav className="lg:hidden relative z-40 h-[calc(4rem+var(--safe-bottom))] pb-[var(--safe-bottom)] border-t theme-surface shrink-0 grid grid-cols-4 items-center">
         {[
           {id: 'home' as const, label: t.navHome, icon: Shield},
           {id: 'servers' as const, label: t.navServers, icon: Globe2},
@@ -925,7 +1037,7 @@ export default function App() {
 
       {/* Toast Notification (Responsive wrap + dismiss button so long core messages never clip) */}
       {toast && (
-        <div className="animate-toast-in fixed top-16 left-1/2 -translate-x-1/2 z-[60] w-[min(92vw,420px)] px-4 py-3 rounded-2xl shadow-2xl text-xs font-semibold text-white bg-slate-900/95 dark:bg-slate-800/95 backdrop-blur-md border border-white/15 flex items-start justify-between gap-2.5">
+        <div className="animate-toast-in fixed top-[calc(3.75rem+var(--safe-top))] left-1/2 -translate-x-1/2 z-[110] w-[min(92vw,420px)] px-4 py-3 rounded-2xl shadow-2xl text-xs font-semibold text-white bg-slate-900/95 dark:bg-slate-800/95 backdrop-blur-md border border-white/15 flex items-start justify-between gap-2.5">
           <span
             className={`break-words leading-relaxed flex-1 ${
               toast.isError ? 'text-rose-300' : 'text-emerald-300'
@@ -941,6 +1053,53 @@ export default function App() {
           >
             <X className="w-4 h-4" />
           </button>
+        </div>
+      )}
+
+      {/* ExpressVPN Launch Splash Overlay */}
+      {showSplash && (
+        <div
+          className={`fixed inset-0 z-[120] flex flex-col items-center justify-center px-6 transition-opacity duration-300 ${
+            splashFading ? 'opacity-0 pointer-events-none' : 'opacity-100'
+          }`}
+          style={{
+            background: darkMode ? theme.heroDarkGradient : theme.heroLightGradient,
+          }}
+        >
+          <div className="relative flex items-center justify-center w-32 h-32">
+            <svg
+              className="absolute inset-0 w-full h-full animate-arc-orbit"
+              viewBox="0 0 120 120"
+            >
+              <circle
+                cx="60"
+                cy="60"
+                r="54"
+                fill="none"
+                stroke="rgba(255,255,255,0.22)"
+                strokeWidth="3.5"
+              />
+              <circle
+                cx="60"
+                cy="60"
+                r="54"
+                fill="none"
+                stroke="#FFFFFF"
+                strokeWidth="4"
+                strokeLinecap="round"
+                strokeDasharray="95 250"
+              />
+            </svg>
+            <div className="w-22 h-22 rounded-3xl bg-white/15 backdrop-blur-md border border-white/25 shadow-2xl flex items-center justify-center">
+              <BrandMark size={64} />
+            </div>
+          </div>
+          <h1 className="mt-6 font-display font-extrabold text-2xl tracking-tight text-white">
+            {t.appName}
+          </h1>
+          <p className="mt-2 text-xs text-white/85 text-center max-w-xs">
+            {t.splashSubtitle}
+          </p>
         </div>
       )}
     </div>

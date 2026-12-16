@@ -50,6 +50,12 @@ class ExPickoVpnService : VpnService() {
     private var wgManager: WireGuardManager? = null
     private var dnsLoop: LocalDnsTunnelLoop? = null
 
+    @Volatile
+    private var wireGuardManagedActive = false
+
+    @Volatile
+    private var wireGuardTransitionAt = 0L
+
     private var currentConfigId: String? = null
 
     override fun onCreate() {
@@ -86,6 +92,13 @@ class ExPickoVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        // When switching TO WireGuard, GoBackend$VpnService takes the system VPN slot
+        // and triggers onRevoke() on ExPickoVpnService. Ignore that self-takeover!
+        if (wireGuardManagedActive || (wgManager != null && System.currentTimeMillis() - wireGuardTransitionAt < 15_000L)) {
+            stopXrayAndDnsOnly()
+            return
+        }
+
         activeJob?.cancel()
         serviceScope.launch {
             engineMutex.withLock {
@@ -99,12 +112,20 @@ class ExPickoVpnService : VpnService() {
 
     override fun onDestroy() {
         activeJob?.cancel()
-        stopAllEngines()
+        stopAllEngines(emitDisconnected = false)
         super.onDestroy()
     }
 
     private suspend fun handleStart(payloadRaw: String) {
+        val hadWireGuard = wireGuardManagedActive || wgManager != null
+        val hadTun = tunPfd != null || coreController != null || dnsLoop != null
+
         stopAllEngines(emitDisconnected = false)
+        if (hadWireGuard) {
+            delay(400)
+        } else if (hadTun) {
+            delay(180)
+        }
 
         val payload = try {
             JSONObject(payloadRaw)
@@ -124,6 +145,7 @@ class ExPickoVpnService : VpnService() {
         val name = payload.optString("name", "ExPickoVPN")
         val protocol = payload.optString("protocol")
         val category = payload.optString("category")
+        val isSecret = payload.optBoolean("secret", false)
         val settings = payload.optJSONObject("settings") ?: JSONObject()
         currentConfigId = configId
 
@@ -137,14 +159,17 @@ class ExPickoVpnService : VpnService() {
         try {
             when {
                 category == "v2ray" || category == "json" -> {
-                    startXrayEngine(configId, name, protocol, payload.optString("xrayJson"), settings)
+                    startXrayEngine(configId, name, protocol, payload.optString("xrayJson"), settings, isSecret)
                 }
                 protocol == "WireGuard" -> {
                     val rawConf = payload.optString("rawContent")
                     val wgObj = payload.optJSONObject("wireguard")
-                    val wgDns = wgObj?.optString("dns", "1.1.1.1")
-                        ?.split(",")?.firstOrNull()?.trim().orEmpty().ifEmpty { "1.1.1.1" }
-                    startWireGuardWithFallback(configId, name, rawConf, wgDns)
+                    val wgDnsRaw = wgObj?.optString("dns", "9.9.9.9").orEmpty()
+                    val wgDnsList = wgDnsRaw.split(",")
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .ifEmpty { listOf("9.9.9.9") }
+                    startWireGuardWithFallback(configId, name, rawConf, wgDnsList, isSecret)
                 }
                 protocol == "DNS" -> {
                     val dnsObj = payload.optJSONObject("dns")
@@ -158,23 +183,23 @@ class ExPickoVpnService : VpnService() {
                     if (primaryV6.isNotBlank()) endpoints.add(NetworkProbe.parseHostPort(primaryV6, "2620:fe::fe", 53))
                     if (secondaryV6.isNotBlank()) endpoints.add(NetworkProbe.parseHostPort(secondaryV6, "2620:fe::9", 53))
                     if (endpoints.isEmpty()) endpoints.add(Pair("9.9.9.9", 53))
-                    startDnsOrDohTunnel(configId, name, "DNS", null, endpoints, wgFallback = false)
+                    startDnsOrDohTunnel(configId, name, "DNS", null, endpoints, wgFallback = false, isSecret = isSecret)
                 }
                 protocol == "DoH" -> {
                     val dohUrl = payload.optString("dohUrl", payload.optString("rawContent"))
-                    startDnsOrDohTunnel(configId, name, "DOH", dohUrl, emptyList(), wgFallback = false)
+                    startDnsOrDohTunnel(configId, name, "DOH", dohUrl, emptyList(), wgFallback = false, isSecret = isSecret)
                 }
                 else -> {
                     throw IllegalArgumentException("Unsupported protocol: $protocol")
                 }
             }
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             stopAllEngines(emitDisconnected = false)
             VpnStateHolder.update(
                 VpnSnapshot(
                     status = "disconnected",
                     configId = null,
-                    error = e.message ?: "Connection failed",
+                    error = t.message ?: "Connection failed",
                     errorTimestamp = System.currentTimeMillis()
                 )
             )
@@ -183,12 +208,19 @@ class ExPickoVpnService : VpnService() {
         }
     }
 
-    private fun startXrayEngine(
+    private suspend fun establishTunWithRetry(builder: Builder, errorMsg: String): ParcelFileDescriptor {
+        builder.establish()?.let { return it }
+        delay(350)
+        return builder.establish() ?: throw IllegalStateException(errorMsg)
+    }
+
+    private suspend fun startXrayEngine(
         configId: String,
         name: String,
         protocol: String,
         xrayJson: String,
-        settings: JSONObject
+        settings: JSONObject,
+        isSecret: Boolean
     ) {
         if (xrayJson.isBlank()) throw IllegalStateException("Empty Xray config")
 
@@ -222,7 +254,7 @@ class ExPickoVpnService : VpnService() {
             builder.addRoute("::", 0)
         }
 
-        val pfd = builder.establish() ?: throw IllegalStateException("Failed to establish VPN TUN")
+        val pfd = establishTunWithRetry(builder, "Failed to establish VPN TUN")
         tunPfd = pfd
 
         if (useHevTun) {
@@ -256,7 +288,8 @@ class ExPickoVpnService : VpnService() {
         }
 
         val tunnelLabel = protocol.ifBlank { "Xray" }
-        startForegroundCompat("ExPickoVPN · $name", "Connected · $tunnelLabel Tunnel")
+        val notifDetail = if (isSecret) "Connected · Protected" else "Connected · $tunnelLabel Tunnel"
+        startForegroundCompat("ExPickoVPN · $name", notifDetail)
         VpnStateHolder.update(
             VpnSnapshot(
                 status = "connected",
@@ -313,113 +346,134 @@ class ExPickoVpnService : VpnService() {
         configId: String,
         name: String,
         rawConf: String,
-        wgDns: String
+        wgDnsList: List<String>,
+        isSecret: Boolean
     ) {
-        val manager = WireGuardManager(this) {
-            stopAllEngines(emitDisconnected = true)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-        }
-        wgManager = manager
-        var wgStarted = false
-        try {
-            manager.start(rawConf)
-            wgStarted = true
-        } catch (_: Exception) {
-            wgStarted = false
-        }
+        val primaryWgDns = wgDnsList.firstOrNull() ?: "9.9.9.9"
+        val exposedDnsLabel = if (isSecret) "Protected" else primaryWgDns
+        val hasPeers = WireGuardManager.hasValidPeer(rawConf)
 
-        if (wgStarted) {
-            // Trigger an immediate DNS packet through the WireGuard TUN so handshake happens right away
-            serviceScope.launch {
-                try {
-                    val probeQuery = byteArrayOf(
-                        0x19, 0x20, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                        0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x03, 0x63, 0x6f, 0x6d,
-                        0x00, 0x00, 0x01, 0x00, 0x01
-                    )
-                    DatagramSocket().use { sock ->
-                        sock.soTimeout = 1500
-                        sock.send(DatagramPacket(probeQuery, probeQuery.size, InetAddress.getByName("1.1.1.1"), 53))
-                        val resp = ByteArray(512)
-                        sock.receive(DatagramPacket(resp, resp.size))
+        if (hasPeers) {
+            val manager = WireGuardManager(this) {
+                if (wireGuardManagedActive) {
+                    serviceScope.launch {
+                        engineMutex.withLock {
+                            stopAllEngines(emitDisconnected = true)
+                        }
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
                     }
-                } catch (_: Exception) {
                 }
             }
+            wgManager = manager
+            wireGuardTransitionAt = System.currentTimeMillis()
+            wireGuardManagedActive = true
 
-            // Monitor handshake / real download RX for up to 3.5 seconds
-            var gotDownload = false
-            for (attempt in 0 until 7) {
-                delay(500)
-                val (rx, _) = manager.getStats()
-                if (rx > 0L) {
-                    gotDownload = true
-                    break
-                }
+            var wgStarted = false
+            try {
+                manager.start(rawConf)
+                wgStarted = true
+            } catch (_: Throwable) {
+                wgStarted = false
             }
 
-            if (gotDownload) {
-                startForegroundCompat("ExPickoVPN · $name", "WireGuard Connected")
-                VpnStateHolder.update(
-                    VpnSnapshot(
-                        status = "connected",
-                        configId = configId,
-                        wgFallbackToDns = false,
-                        activeDnsUsed = wgDns
-                    )
-                )
-                statsJob?.cancel()
-                statsJob = serviceScope.launch {
-                    var prevRx = 0L
-                    var prevTx = 0L
-                    while (isActive) {
-                        delay(1000)
-                        val (rx, tx) = manager.getStats()
-                        val rxSpeed = maxOf(0L, rx - prevRx)
-                        val txSpeed = maxOf(0L, tx - prevTx)
-                        prevRx = rx
-                        prevTx = tx
-                        VpnStateHolder.update(
-                            VpnSnapshot(
-                                status = "connected",
-                                configId = configId,
-                                wgFallbackToDns = false,
-                                activeDnsUsed = wgDns,
-                                rxBytes = rx,
-                                txBytes = tx,
-                                rxSpeedBps = rxSpeed,
-                                txSpeedBps = txSpeed
-                            )
+            if (wgStarted) {
+                serviceScope.launch {
+                    try {
+                        val probeQuery = byteArrayOf(
+                            0x19, 0x20, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                            0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x03, 0x63, 0x6f, 0x6d,
+                            0x00, 0x00, 0x01, 0x00, 0x01
                         )
+                        DatagramSocket().use { sock ->
+                            sock.soTimeout = 1500
+                            sock.send(DatagramPacket(probeQuery, probeQuery.size, InetAddress.getByName("1.1.1.1"), 53))
+                            val resp = ByteArray(512)
+                            sock.receive(DatagramPacket(resp, resp.size))
+                        }
+                    } catch (_: Exception) {
                     }
                 }
-                return
+
+                var gotDownload = false
+                for (attempt in 0 until 7) {
+                    delay(500)
+                    val (rx, _) = manager.getStats()
+                    if (rx > 0L) {
+                        gotDownload = true
+                        break
+                    }
+                }
+
+                if (gotDownload) {
+                    startForegroundCompat(
+                        "ExPickoVPN · $name",
+                        if (isSecret) "Connected · Protected" else "WireGuard Connected"
+                    )
+                    VpnStateHolder.update(
+                        VpnSnapshot(
+                            status = "connected",
+                            configId = configId,
+                            wgFallbackToDns = false,
+                            activeDnsUsed = exposedDnsLabel
+                        )
+                    )
+                    statsJob?.cancel()
+                    statsJob = serviceScope.launch {
+                        var prevRx = 0L
+                        var prevTx = 0L
+                        while (isActive && wireGuardManagedActive) {
+                            delay(1000)
+                            val (rx, tx) = manager.getStats()
+                            val rxSpeed = maxOf(0L, rx - prevRx)
+                            val txSpeed = maxOf(0L, tx - prevTx)
+                            prevRx = rx
+                            prevTx = tx
+                            VpnStateHolder.update(
+                                VpnSnapshot(
+                                    status = "connected",
+                                    configId = configId,
+                                    wgFallbackToDns = false,
+                                    activeDnsUsed = exposedDnsLabel,
+                                    rxBytes = rx,
+                                    txBytes = tx,
+                                    rxSpeedBps = rxSpeed,
+                                    txSpeedBps = txSpeed
+                                )
+                            )
+                        }
+                    }
+                    return
+                }
             }
 
-            // No RX download received -> seamlessly fall back to this WireGuard config's DNS
+            // Tear down GoBackend cleanly before starting DNS fallback TUN
+            wireGuardManagedActive = false
             manager.stop()
-            delay(250)
+            wgManager = null
+            delay(380)
         }
 
-        val fallbackPair = NetworkProbe.parseHostPort(wgDns, "9.9.9.9", 53)
+        val fallbackServers = wgDnsList.map { NetworkProbe.parseHostPort(it, "9.9.9.9", 53) }
         startDnsOrDohTunnel(
             configId = configId,
             name = name,
             mode = "DNS",
             dohUrl = null,
-            dnsServers = listOf(fallbackPair),
-            wgFallback = true
+            dnsServers = fallbackServers,
+            wgFallback = true,
+            isSecret = isSecret
         )
     }
 
-    private fun startDnsOrDohTunnel(
+    private suspend fun startDnsOrDohTunnel(
         configId: String,
         name: String,
         mode: String,
         dohUrl: String?,
         dnsServers: List<Pair<String, Int>>,
-        wgFallback: Boolean
+        wgFallback: Boolean,
+        isSecret: Boolean
     ) {
         val builder = Builder()
             .setSession(name)
@@ -432,7 +486,7 @@ class ExPickoVpnService : VpnService() {
             .addDnsServer("fd00:10:10::2")
             .addDisallowedApplication(packageName)
 
-        val pfd = builder.establish() ?: throw IllegalStateException("Failed to establish DNS TUN")
+        val pfd = establishTunWithRetry(builder, "Failed to establish DNS TUN")
         tunPfd = pfd
 
         val loop = LocalDnsTunnelLoop(
@@ -451,13 +505,18 @@ class ExPickoVpnService : VpnService() {
         }
         loop.start()
 
-        val activeDnsLabel = if (mode == "DOH") {
+        val activeDnsLabel = if (isSecret) {
+            "Protected"
+        } else if (mode == "DOH") {
             dohUrl ?: "DoH"
         } else {
             dnsServers.firstOrNull()?.let { "${it.first}:${it.second}" } ?: "9.9.9.9"
         }
 
-        startForegroundCompat("ExPickoVPN · $name", "Connected · $activeDnsLabel")
+        startForegroundCompat(
+            "ExPickoVPN · $name",
+            if (isSecret) "Connected · Protected" else "Connected · $activeDnsLabel"
+        )
         VpnStateHolder.update(
             VpnSnapshot(
                 status = "connected",
@@ -497,20 +556,41 @@ class ExPickoVpnService : VpnService() {
         }
     }
 
+    private fun stopXrayAndDnsOnly() {
+        synchronized(engineLock) {
+            try { dnsLoop?.stop() } catch (_: Throwable) {}
+            dnsLoop = null
+
+            val hadHev = useHevTunActive
+            if (hadHev) {
+                HevTProxyBridge.stop()
+                useHevTunActive = false
+            }
+
+            try { coreController?.stopLoop() } catch (_: Throwable) {}
+            coreController = null
+
+            try { tunPfd?.close() } catch (_: Throwable) {}
+            tunPfd = null
+        }
+    }
+
     private fun stopAllEngines(emitDisconnected: Boolean = true) {
         synchronized(engineLock) {
             statsJob?.cancel()
             statsJob = null
 
+            wireGuardManagedActive = false
+
             try {
                 dnsLoop?.stop()
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
             dnsLoop = null
 
             try {
                 wgManager?.stop()
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
             wgManager = null
 
@@ -526,13 +606,13 @@ class ExPickoVpnService : VpnService() {
 
             try {
                 coreController?.stopLoop()
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
             coreController = null
 
             try {
                 tunPfd?.close()
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
             tunPfd = null
 
@@ -570,8 +650,11 @@ class ExPickoVpnService : VpnService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val smallIconRes = resources.getIdentifier("ic_stat_vpn", "drawable", packageName)
+            .takeIf { it != 0 } ?: R.mipmap.ic_launcher
+
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(smallIconRes)
             .setContentTitle(title)
             .setContentText(text)
             .setContentIntent(openPi)

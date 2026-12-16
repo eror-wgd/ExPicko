@@ -1,5 +1,6 @@
 import {Moon, RotateCcw, Sun} from 'lucide-react';
 import {useState} from 'react';
+import {createPortal} from 'react-dom';
 import type {AppLanguage, ExpressTheme, V2raySettings} from '../types/vpn.ts';
 import {DEFAULT_V2RAY_SETTINGS} from '../types/vpn.ts';
 import {SUPPORTED_LANGUAGES} from '../utils/i18n.ts';
@@ -84,14 +85,14 @@ export function SettingsScreen({
   );
 
   return (
-    <div className="p-4 sm:p-5 space-y-6 pb-24">
+    <div className="p-4 sm:p-5 space-y-6 pb-24 safe-top-pad">
       <div className="flex items-center justify-between">
         <h2 className="font-display font-bold text-lg text-slate-900 dark:text-slate-100">
           {t.settingsTitle}
         </h2>
       </div>
 
-      {/* Section 1: ExpressVPN Themes, Dark Mode & Languages (No Arabic) */}
+      {/* Section 1: 12 ExpressVPN Themes, Dark Mode & Languages */}
       <section className="theme-surface rounded-2xl border overflow-hidden shadow-xs">
         <div className="px-4 py-3 border-b border-black/6 dark:border-white/8">
           <h3 className="font-display font-semibold text-sm text-slate-900 dark:text-slate-100">
@@ -102,7 +103,7 @@ export function SettingsScreen({
         {/* ExpressVPN Theme Swatches */}
         <div className="p-4 space-y-3 border-b border-black/6 dark:border-white/8">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            {t.themeLabel}
+            {t.themeLabel} ({Object.keys(EXPRESS_THEMES).length})
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
             {Object.values(EXPRESS_THEMES).map((item) => {
@@ -112,7 +113,7 @@ export function SettingsScreen({
                   key={item.id}
                   type="button"
                   onClick={() => onChangeTheme(item.id)}
-                  className="min-h-[48px] p-2.5 rounded-xl border text-start flex items-center gap-2.5 transition-all duration-150 active:scale-[0.97] cursor-pointer"
+                  className="min-h-[48px] p-2.5 rounded-xl border text-start flex items-center gap-2 transition-all duration-150 active:scale-[0.97] cursor-pointer"
                   style={{
                     borderColor: active ? item.accent : 'var(--app-border)',
                     backgroundColor: active
@@ -126,12 +127,12 @@ export function SettingsScreen({
                     {item.previewSwatches.map((hex, i) => (
                       <span
                         key={i}
-                        className="w-4 h-4 rounded-full border border-black/15"
+                        className="w-3.5 h-3.5 rounded-full border border-black/15"
                         style={{backgroundColor: hex}}
                       />
                     ))}
                   </div>
-                  <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
+                  <span className="text-[11.5px] font-semibold text-slate-800 dark:text-slate-100 truncate">
                     {lang === 'fa' ? item.nameFa : item.nameEn}
                   </span>
                 </button>
@@ -196,7 +197,6 @@ export function SettingsScreen({
         </div>
 
         <div className="divide-y divide-black/6 dark:divide-white/8">
-          {/* Prefer IPv6 */}
           <div className="px-4 py-3.5 flex items-center justify-between gap-4">
             <div className="min-w-0">
               <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
@@ -214,7 +214,6 @@ export function SettingsScreen({
             />
           </div>
 
-          {/* Enable local DNS */}
           <div className="px-4 py-3.5 flex items-center justify-between gap-4">
             <div className="min-w-0">
               <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
@@ -238,7 +237,6 @@ export function SettingsScreen({
             />
           </div>
 
-          {/* Enable FakeDNS (dimmed when local DNS disabled, matching screenshot) */}
           <div
             className={`px-4 py-3.5 flex items-center justify-between gap-4 ${
               !v2raySettings.enableLocalDns ? 'opacity-50' : ''
@@ -261,7 +259,6 @@ export function SettingsScreen({
             />
           </div>
 
-          {/* VPN DNS (IPv4/IPv6 only) - default 9.9.9.9 */}
           <button
             type="button"
             onClick={() => openTextDialog('vpnDns', t.vpnDns, v2raySettings.vpnDns)}
@@ -275,7 +272,6 @@ export function SettingsScreen({
             </div>
           </button>
 
-          {/* Add HTTP proxy to VPN */}
           <div className="px-4 py-3.5 flex items-center justify-between gap-4">
             <div className="min-w-0">
               <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
@@ -296,7 +292,6 @@ export function SettingsScreen({
             />
           </div>
 
-          {/* Bypass LAN in VPN mode */}
           <button
             type="button"
             onClick={() =>
@@ -316,7 +311,6 @@ export function SettingsScreen({
             </div>
           </button>
 
-          {/* VPN Interface Address */}
           <button
             type="button"
             onClick={() =>
@@ -336,7 +330,6 @@ export function SettingsScreen({
             </div>
           </button>
 
-          {/* VPN MTU (default 1500) */}
           <button
             type="button"
             onClick={() => openTextDialog('vpnMtu', t.vpnMtu, String(v2raySettings.vpnMtu))}
@@ -350,7 +343,6 @@ export function SettingsScreen({
             </div>
           </button>
 
-          {/* Use Hev TUN */}
           <div className="px-4 py-3.5 flex items-center justify-between gap-4">
             <div className="min-w-0">
               <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
@@ -368,7 +360,6 @@ export function SettingsScreen({
             />
           </div>
 
-          {/* Hev TUN log level */}
           <button
             type="button"
             onClick={() =>
@@ -388,7 +379,6 @@ export function SettingsScreen({
             </div>
           </button>
 
-          {/* Routing Mode */}
           <button
             type="button"
             onClick={() =>
@@ -408,7 +398,6 @@ export function SettingsScreen({
             </div>
           </button>
 
-          {/* Sniffing, Mux, Allow Insecure */}
           <div className="px-4 py-3.5 flex items-center justify-between gap-4">
             <span className="text-sm font-medium text-slate-900 dark:text-slate-100">
               {t.sniffing}
@@ -445,7 +434,6 @@ export function SettingsScreen({
             />
           </div>
 
-          {/* Local Ports */}
           <div className="grid grid-cols-2 divide-x rtl:divide-x-reverse divide-black/6 dark:divide-white/8">
             <button
               type="button"
@@ -479,83 +467,91 @@ export function SettingsScreen({
         </div>
       </section>
 
-      {/* Edit Dialog */}
-      {dialog && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
-          <div className="animate-modal-pop theme-surface w-full max-w-sm rounded-3xl border p-5 space-y-4 shadow-2xl">
-            <h4 className="font-display font-bold text-base text-slate-900 dark:text-slate-100">
-              {dialog.title}
-            </h4>
+      {/* Edit Dialog — Portaled directly to document.body so it NEVER detaches/offsets in viewport */}
+      {dialog &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4"
+            onClick={() => setDialog(null)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="animate-modal-pop theme-surface w-full max-w-sm rounded-3xl border p-5 space-y-4 shadow-2xl"
+            >
+              <h4 className="font-display font-bold text-base text-slate-900 dark:text-slate-100">
+                {dialog.title}
+              </h4>
 
-            {'options' in dialog ? (
-              <div className="space-y-1.5">
-                {dialog.options.map((opt) => (
-                  <button
-                    key={opt}
-                    type="button"
-                    onClick={() => {
-                      onUpdateV2ray({...v2raySettings, [dialog.key]: opt});
-                      setDialog(null);
-                    }}
-                    className="w-full min-h-[44px] px-3.5 rounded-xl text-start text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
-                  >
-                    {opt}
-                  </button>
-                ))}
-              </div>
-            ) : (
-              <>
-                <input
-                  type={
-                    dialog.key === 'vpnMtu' ||
-                    dialog.key === 'socksPort' ||
-                    dialog.key === 'httpPort'
-                      ? 'number'
-                      : 'text'
-                  }
-                  dir="ltr"
-                  value={textInput}
-                  onChange={(e) => setTextInput(e.target.value)}
-                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-black/15 dark:border-white/15 bg-transparent font-mono-num text-sm text-slate-900 dark:text-slate-100"
-                />
-                <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setDialog(null)}
-                    className="min-h-[42px] px-4 rounded-xl text-sm font-medium text-slate-600 dark:text-slate-300 cursor-pointer"
-                  >
-                    {t.cancel}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const val = textInput.trim();
-                      if (!val) return;
-                      if (
-                        dialog.key === 'vpnMtu' ||
-                        dialog.key === 'socksPort' ||
-                        dialog.key === 'httpPort'
-                      ) {
-                        const num = parseInt(val, 10);
-                        if (!Number.isNaN(num) && num > 0) {
-                          onUpdateV2ray({...v2raySettings, [dialog.key]: num});
-                        }
-                      } else {
-                        onUpdateV2ray({...v2raySettings, [dialog.key]: val});
-                      }
-                      setDialog(null);
-                    }}
-                    className="min-h-[42px] px-5 rounded-xl text-sm font-semibold text-white cursor-pointer"
-                    style={{backgroundColor: theme.accent}}
-                  >
-                    {t.save}
-                  </button>
+              {'options' in dialog ? (
+                <div className="space-y-1.5">
+                  {dialog.options.map((opt) => (
+                    <button
+                      key={opt}
+                      type="button"
+                      onClick={() => {
+                        onUpdateV2ray({...v2raySettings, [dialog.key]: opt});
+                        setDialog(null);
+                      }}
+                      className="w-full min-h-[44px] px-3.5 rounded-xl text-start text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                    >
+                      {opt}
+                    </button>
+                  ))}
                 </div>
-              </>
-            )}
-          </div>
-        </div>
-      )}
+              ) : (
+                <>
+                  <input
+                    type={
+                      dialog.key === 'vpnMtu' ||
+                      dialog.key === 'socksPort' ||
+                      dialog.key === 'httpPort'
+                        ? 'number'
+                        : 'text'
+                    }
+                    dir="ltr"
+                    value={textInput}
+                    onChange={(e) => setTextInput(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-black/15 dark:border-white/15 bg-transparent font-mono-num text-sm text-slate-900 dark:text-slate-100"
+                  />
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setDialog(null)}
+                      className="min-h-[42px] px-4 rounded-xl text-sm font-medium text-slate-600 dark:text-slate-300 cursor-pointer"
+                    >
+                      {t.cancel}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const val = textInput.trim();
+                        if (!val) return;
+                        if (
+                          dialog.key === 'vpnMtu' ||
+                          dialog.key === 'socksPort' ||
+                          dialog.key === 'httpPort'
+                        ) {
+                          const num = parseInt(val, 10);
+                          if (!Number.isNaN(num) && num > 0) {
+                            onUpdateV2ray({...v2raySettings, [dialog.key]: num});
+                          }
+                        } else {
+                          onUpdateV2ray({...v2raySettings, [dialog.key]: val});
+                        }
+                        setDialog(null);
+                      }}
+                      className="min-h-[42px] px-5 rounded-xl text-sm font-semibold text-white cursor-pointer"
+                      style={{backgroundColor: theme.accent}}
+                    >
+                      {t.save}
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

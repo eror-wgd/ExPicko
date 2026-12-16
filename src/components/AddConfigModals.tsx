@@ -14,8 +14,9 @@ import {
   X,
 } from 'lucide-react';
 import {useEffect, useRef, useState} from 'react';
+import {createPortal} from 'react-dom';
 import type {VpnConfig, WireGuardPeer} from '../types/vpn.ts';
-import {COUNTRY_CATALOG} from '../utils/countries.ts';
+import {COUNTRY_CATALOG, detectCountryFromNameOnly} from '../utils/countries.ts';
 import {deriveWireGuardPublicKey, generateWireGuardKeypair} from '../utils/cryptoWireguard.ts';
 import type {TranslationDict} from '../utils/i18n.ts';
 import {
@@ -181,11 +182,7 @@ export function AddConfigModals({
         setWgAddress(editingConfig.wireguard.address);
         setWgDns(editingConfig.wireguard.dns);
         setWgMtu(editingConfig.wireguard.mtu ? String(editingConfig.wireguard.mtu) : '');
-        setWgPeers(
-          editingConfig.wireguard.peers.length > 0
-            ? editingConfig.wireguard.peers
-            : [{publicKey: '', endpoint: '', allowedIPs: '0.0.0.0/0, ::/0'}]
-        );
+        setWgPeers(editingConfig.wireguard.peers || []);
       }
       if (editingConfig.dns) {
         setDnsName(editingConfig.name);
@@ -223,8 +220,10 @@ export function AddConfigModals({
   const processImportedText = (raw: string, fileName?: string) => {
     const result = autoParseClipboardOrFile(raw, fileName);
     if (!result.ok) {
-      // Strictly show generic invalid format error without explaining why
-      onShowToast(t.invalidFormat, true);
+      onShowToast(
+        result.error === 'MISSING_COUNTRY' ? t.missingCountryError : t.invalidFormat,
+        true
+      );
       return;
     }
     if (result.needsDohName) {
@@ -271,13 +270,15 @@ export function AddConfigModals({
     if (!files || files.length === 0) return;
     let addedCount = 0;
     let hadError = false;
+    let hadMissingCountry = false;
     const batchConfigs: VpnConfig[] = [];
 
     for (const file of Array.from(files)) {
       const content = await file.text();
       const result = autoParseClipboardOrFile(content, file.name);
       if (!result.ok) {
-        hadError = true;
+        if (result.error === 'MISSING_COUNTRY') hadMissingCountry = true;
+        else hadError = true;
       } else if (result.configs.length > 0) {
         batchConfigs.push(...result.configs);
         addedCount += result.configs.length;
@@ -291,15 +292,19 @@ export function AddConfigModals({
       onShowToast(`${t.importSuccess} (${addedCount})`);
       onClose();
     }
-    if (hadError && batchConfigs.length === 0) {
-      onShowToast(t.invalidFormat, true);
-    } else if (hadError) {
-      onShowToast(t.invalidFormat, true);
+    if (batchConfigs.length === 0) {
+      if (hadMissingCountry) {
+        onShowToast(t.missingCountryError, true);
+      } else if (hadError) {
+        onShowToast(t.invalidFormat, true);
+      }
+    } else if (hadError || hadMissingCountry) {
+      onShowToast(hadMissingCountry ? t.missingCountryError : t.invalidFormat, true);
     }
   };
 
   const handleSaveManualWg = () => {
-    if (!wgPrivateKey.trim() || wgPeers.length === 0 || !wgPeers[0].publicKey.trim()) {
+    if (!wgPrivateKey.trim()) {
       onShowToast(t.invalidFormat, true);
       return;
     }
@@ -313,10 +318,16 @@ export function AddConfigModals({
       peers: cleanPeers,
     };
     const rawContent = serializeWireGuardConfig(wgCountry, wgSecret, wgData);
-    const ep = cleanPeers[0].endpoint || '';
+    const ep = cleanPeers[0]?.endpoint || '';
     const epMatch = ep.match(/^(\[[^\]]+\]|[^:]+):(\d+)$/);
-    const host = epMatch ? epMatch[1].replace(/^\[|\]$/g, '') : ep || '127.0.0.1';
-    const port = epMatch ? parseInt(epMatch[2], 10) || 51820 : 51820;
+    const firstDns = wgData.dns.split(',')[0].trim();
+    const firstDnsHost = firstDns.split(':')[0].replace(/^\[|\]$/g, '') || '9.9.9.9';
+    const host = ep
+      ? epMatch
+        ? epMatch[1].replace(/^\[|\]$/g, '')
+        : ep
+      : firstDnsHost;
+    const port = ep ? (epMatch ? parseInt(epMatch[2], 10) || 51820 : 51820) : 53;
 
     if (mode === 'edit_config' && editingConfig) {
       onUpdateConfig({
@@ -462,10 +473,17 @@ export function AddConfigModals({
         onShowToast(t.invalidFormat, true);
         return;
       }
+      const finalName = editName.trim() || parsed.name;
+      const detectedCountry = detectCountryFromNameOnly(finalName);
+      if (detectedCountry === 'ZZ') {
+        onShowToast(t.missingCountryError, true);
+        return;
+      }
       onUpdateConfig({
         ...parsed,
         id: editingConfig.id,
-        name: editName.trim() || parsed.name,
+        name: finalName,
+        countryCode: detectedCountry,
         createdAt: editingConfig.createdAt,
       });
       onClose();
@@ -479,7 +497,14 @@ export function AddConfigModals({
         editingConfig.subscriptionName,
         true
       );
-      if (!res.ok || !res.configs[0]) {
+      if (!res.ok) {
+        onShowToast(
+          res.error === 'MISSING_COUNTRY' ? t.missingCountryError : t.invalidFormat,
+          true
+        );
+        return;
+      }
+      if (!res.configs[0]) {
         onShowToast(t.invalidFormat, true);
         return;
       }
@@ -517,8 +542,8 @@ export function AddConfigModals({
 
   const countryOptions = COUNTRY_CATALOG.filter((c) => c.code !== 'ZZ');
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm p-0 sm:p-4">
+  return createPortal(
+    <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm p-0 sm:p-4">
       <input
         ref={fileInputRef}
         type="file"
@@ -966,7 +991,7 @@ export function AddConfigModals({
                       <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
                         Peer #{idx + 1}
                       </span>
-                      {wgPeers.length > 1 && (
+                      {wgPeers.length > 0 && (
                         <button
                           type="button"
                           onClick={() =>
@@ -1314,6 +1339,7 @@ export function AddConfigModals({
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

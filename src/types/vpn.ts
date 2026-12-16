@@ -2,7 +2,19 @@ export type ProtocolFilter = 'auto' | 'wireguard' | 'v2ray' | 'json' | 'dns' | '
 
 export type ConfigProtocol = 'WireGuard' | 'VLESS' | 'VMess' | 'Trojan' | 'Json' | 'DNS' | 'DoH';
 
-export type ExpressTheme = 'classic' | 'midnight' | 'forest' | 'arctic' | 'sunset';
+export type ExpressTheme =
+  | 'classic'
+  | 'obsidian_violet'
+  | 'electric_indigo'
+  | 'deep_ocean'
+  | 'arctic'
+  | 'royal_amethyst'
+  | 'forest'
+  | 'emerald_bright'
+  | 'sunset'
+  | 'rose_quartz'
+  | 'amber_gold'
+  | 'monochrome';
 
 export type AppLanguage = 'en' | 'fa' | 'de' | 'fr' | 'es' | 'tr' | 'ru';
 
@@ -60,6 +72,10 @@ export interface SubscriptionItem {
   configCount: number;
   autoUpdate: boolean;
   status?: 'idle' | 'updating' | 'ok' | 'error';
+  uploadBytes?: number;
+  downloadBytes?: number;
+  totalBytes?: number;
+  expireTimestamp?: number;
 }
 
 export interface V2raySettings {
