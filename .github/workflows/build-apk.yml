@@ -1,3 +1,4 @@
+
 name: Build ExPickoVPN Android APK
 
 on:
@@ -29,13 +30,13 @@ jobs:
         with:
           bun-version: latest
 
-      - name: Install dependencies (bun.lock)
+      - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Build React Web UI (Vite)
+      - name: Build React Web UI
         run: bun run build
 
-      - name: Copy Web UI into Android assets/www
+      - name: Copy Web UI into Android assets
         run: |
           rm -rf android/app/src/main/assets/www
           mkdir -p android/app/src/main/assets/www
@@ -44,7 +45,7 @@ jobs:
       - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
-          distribution: "temurin"
+          distribution: temurin
           java-version: "17"
 
       - name: Setup Gradle 8.9
@@ -52,42 +53,40 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      - name: Download native Xray-core (libv2ray.aar) and hev-socks5-tunnel.aar
+      - name: Download native libraries
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p android/app/libs
+          set -euo pipefail
+          mkdir -p android/app/libs android/app/src/main/assets
 
-          echo "Fetching latest 2dust/AndroidLibXrayLite release..."
-          XRAY_AAR_URL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/2dust/AndroidLibXrayLite/releases/latest" \
-            | jq -r '.assets[] | select(.name | endswith(".aar")) | .browser_download_url' \
-            | head -n 1)
-          if [ -z "$XRAY_AAR_URL" ] || [ "$XRAY_AAR_URL" = "null" ]; then
-            echo "Error: Could not find .aar asset in 2dust/AndroidLibXrayLite latest release"
-            exit 1
-          fi
-          curl -fSL -L "$XRAY_AAR_URL" -o android/app/libs/libv2ray.aar
+          XRAY_AAR_URL=$(curl -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/2dust/AndroidLibXrayLite/releases/latest |
+            jq -r '.assets[] | select(.name | endswith(".aar")) | .browser_download_url' |
+            head -n 1)
 
-          echo "Fetching latest heiher/hev-socks5-tunnel release..."
-          HEV_AAR_URL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/heiher/hev-socks5-tunnel/releases/latest" \
-            | jq -r '.assets[] | select(.name | endswith(".aar")) | .browser_download_url' \
-            | head -n 1)
-          if [ -z "$HEV_AAR_URL" ] || [ "$HEV_AAR_URL" = "null" ]; then
-            echo "Error: Could not find .aar asset in heiher/hev-socks5-tunnel latest release"
-            exit 1
-          fi
-          curl -fSL -L "$HEV_AAR_URL" -o android/app/libs/hev-socks5-tunnel.aar
+          test -n "$XRAY_AAR_URL"
+          test "$XRAY_AAR_URL" != "null"
+          curl -fSL "$XRAY_AAR_URL" -o android/app/libs/libv2ray.aar
 
-          echo "Fetching geoip.dat and geosite.dat for Xray routing..."
-          mkdir -p android/app/src/main/assets
-          curl -fSL -L "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat" \
+          HEV_AAR_URL=$(curl -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/heiher/hev-socks5-tunnel/releases/latest |
+            jq -r '.assets[] | select(.name | endswith(".aar")) | .browser_download_url' |
+            head -n 1)
+
+          test -n "$HEV_AAR_URL"
+          test "$HEV_AAR_URL" != "null"
+          curl -fSL "$HEV_AAR_URL" -o android/app/libs/hev-socks5-tunnel.aar
+
+          curl -fSL \
+            https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat \
             -o android/app/src/main/assets/geoip.dat
-          curl -fSL -L "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat" \
-            -o android/app/src/main/assets/geosite.dat
 
-          ls -lh android/app/libs/ android/app/src/main/assets/
+          curl -fSL \
+            https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat \
+            -o android/app/src/main/assets/geosite.dat
 
       - name: Prepare Release Keystore
         env:
@@ -96,34 +95,41 @@ jobs:
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 --decode > android/app/release.keystore
-          else
-            keytool -genkeypair -v \
-              -keystore android/app/release.keystore \
-              -alias "${KEY_ALIAS:-expicko}" \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass "${KS_PASS:-expicko_release_2026}" \
-              -keypass "${KEY_PASS:-expicko_release_2026}" \
-              -dname "CN=ExPickoVPN, OU=Security, O=ExPicko, L=Zurich, C=CH"
-          fi
+          set -euo pipefail
 
-      - name: Build Signed Release APK with Gradle
+          test -n "$KEYSTORE_B64"
+          test -n "$KS_PASS"
+          test -n "$KEY_ALIAS"
+          test -n "$KEY_PASS"
+
+          echo "$KEYSTORE_B64" | base64 --decode > android/app/release.keystore
+
+          keytool -list \
+            -keystore android/app/release.keystore \
+            -storepass "$KS_PASS" \
+            -alias "$KEY_ALIAS" >/dev/null
+
+      - name: Build Signed Release APK
         working-directory: android
         env:
           ANDROID_KEYSTORE_PATH: release.keystore
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || 'expicko_release_2026' }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'expicko' }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || 'expicko_release_2026' }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: gradle assembleRelease --no-daemon --stacktrace
 
-      - name: Rename and stage APK artifact
+      - name: Verify APK signature
+        run: |
+          $ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)/apksigner verify --verbose \
+            android/app/build/outputs/apk/release/app-release.apk
+
+      - name: Stage APK artifact
         run: |
           mkdir -p release-apk
-          cp android/app/build/outputs/apk/release/app-release.apk release-apk/ExPickoVPN.apk
-          ls -lh release-apk/ExPickoVPN.apk
+          cp android/app/build/outputs/apk/release/app-release.apk \
+            release-apk/ExPickoVPN.apk
 
-      - name: Upload ExPickoVPN APK Artifact
+      - name: Upload ExPickoVPN APK
         uses: actions/upload-artifact@v4
         with:
           name: ExPickoVPN-APK
