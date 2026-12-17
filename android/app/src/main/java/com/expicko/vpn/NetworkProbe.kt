@@ -15,7 +15,9 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -25,7 +27,18 @@ object NetworkProbe {
     private var xrayInited = false
 
     private val xrayMeasureLock = Any()
-    private val dnsPingExecutor = Executors.newCachedThreadPool()
+    private val dnsPingExecutor = ThreadPoolExecutor(
+        8,
+        8,
+        15L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(),
+        ThreadFactory { r ->
+            Thread(r, "expicko-probe").apply { isDaemon = true }
+        }
+    ).apply {
+        allowCoreThreadTimeOut(true)
+    }
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -200,6 +213,54 @@ object NetworkProbe {
         return out.toString()
     }
 
+    fun probeHealthyDnsRanked(endpoints: List<Pair<String, Int>>): List<Pair<String, Int>> {
+        if (endpoints.isEmpty()) return emptyList()
+        data class ProbeResult(val index: Int, val endpoint: Pair<String, Int>, val latencyMs: Long)
+
+        val results = Collections.synchronizedList(mutableListOf<ProbeResult>())
+        val remaining = AtomicInteger(endpoints.size)
+        val allDone = CountDownLatch(1)
+
+        endpoints.forEachIndexed { idx, ep ->
+            try {
+                dnsPingExecutor.execute {
+                    try {
+                        val ms = pingUdpDns(ep.first, ep.second, 1100) ?: pingTcpDns(ep.first, ep.second, 1000)
+                        if (ms != null) {
+                            results.add(ProbeResult(idx, ep, ms))
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        if (remaining.decrementAndGet() <= 0) {
+                            allDone.countDown()
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                if (remaining.decrementAndGet() <= 0) {
+                    allDone.countDown()
+                }
+            }
+        }
+
+        try {
+            allDone.await(1400L, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+        }
+
+        return synchronized(results) {
+            results
+                .sortedWith(
+                    compareBy<ProbeResult> {
+                        val ipv6Penalty = if (it.endpoint.first.contains(':')) 15L else 0L
+                        val primaryGrace = if (it.index == 0) 0L else 12L
+                        it.latencyMs + ipv6Penalty + primaryGrace
+                    }.thenBy { it.index }
+                )
+                .map { it.endpoint }
+        }
+    }
+
     fun probeDnsReachable(endpoints: List<Pair<String, Int>>): Boolean {
         if (endpoints.isEmpty()) return false
         val anyOk = AtomicBoolean(false)
@@ -209,7 +270,7 @@ object NetworkProbe {
             try {
                 dnsPingExecutor.execute {
                     try {
-                        val ms = pingUdpDns(h, p) ?: pingTcpDns(h, p, 1500)
+                        val ms = pingUdpDns(h, p, 1100) ?: pingTcpDns(h, p, 1000)
                         if (ms != null) {
                             anyOk.set(true)
                             signal.countDown()
@@ -228,7 +289,7 @@ object NetworkProbe {
             }
         }
         try {
-            signal.await(2200L, TimeUnit.MILLISECONDS)
+            signal.await(1600L, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
         }
         return anyOk.get()
@@ -242,24 +303,38 @@ object NetworkProbe {
     private fun pingDnsEndpointsParallel(endpoints: List<Pair<String, Int>>, timeoutMs: Long): Long? {
         if (endpoints.isEmpty()) return null
         val latencies = Collections.synchronizedList(mutableListOf<Long>())
-        val latch = CountDownLatch(endpoints.size)
+        val remaining = AtomicInteger(endpoints.size)
+        val firstSignal = CountDownLatch(1)
+        val allSignal = CountDownLatch(1)
         for ((h, p) in endpoints) {
             try {
                 dnsPingExecutor.execute {
                     try {
-                        val ms = pingUdpDns(h, p) ?: pingTcpDns(h, p, 1800)
-                        if (ms != null) latencies.add(ms)
+                        val ms = pingUdpDns(h, p, 1200) ?: pingTcpDns(h, p, 1000)
+                        if (ms != null) {
+                            latencies.add(ms)
+                            firstSignal.countDown()
+                        }
                     } catch (_: Throwable) {
                     } finally {
-                        latch.countDown()
+                        if (remaining.decrementAndGet() <= 0) {
+                            firstSignal.countDown()
+                            allSignal.countDown()
+                        }
                     }
                 }
             } catch (_: Throwable) {
-                latch.countDown()
+                if (remaining.decrementAndGet() <= 0) {
+                    firstSignal.countDown()
+                    allSignal.countDown()
+                }
             }
         }
         try {
-            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+            firstSignal.await(timeoutMs, TimeUnit.MILLISECONDS)
+            if (remaining.get() > 0) {
+                allSignal.await(250L, TimeUnit.MILLISECONDS)
+            }
         } catch (_: InterruptedException) {
         }
         return synchronized(latencies) { latencies.minOrNull() }
@@ -375,7 +450,7 @@ object NetworkProbe {
         }
     }
 
-    private fun pingUdpDns(host: String, port: Int): Long? {
+    private fun pingUdpDns(host: String, port: Int, timeoutMs: Int = 1200): Long? {
         if (host.isBlank() || port !in 1..65535) return null
         return try {
             val query = byteArrayOf(
@@ -385,7 +460,7 @@ object NetworkProbe {
             )
             val addr = InetAddress.getByName(host)
             DatagramSocket().use { sock ->
-                sock.soTimeout = 2000
+                sock.soTimeout = timeoutMs
                 val start = System.nanoTime()
                 sock.send(DatagramPacket(query, query.size, addr, port))
                 val resp = ByteArray(512)

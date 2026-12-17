@@ -327,6 +327,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         isUiForeground = true
+        VpnStateHolder.uiVisible = true
         try {
             webView.onResume()
             webView.resumeTimers()
@@ -338,6 +339,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         isUiForeground = false
+        VpnStateHolder.uiVisible = false
         try {
             webView.onPause()
             webView.pauseTimers()
@@ -348,6 +350,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         isUiForeground = false
+        VpnStateHolder.uiVisible = false
         if (!isChangingConfigurations) {
             AppLaunchState.markColdLaunch()
         }

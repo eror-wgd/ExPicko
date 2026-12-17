@@ -36,12 +36,17 @@ object VpnStateHolder {
         private set
 
     @Volatile
+    var uiVisible: Boolean = false
+
+    @Volatile
     var listener: ((VpnSnapshot) -> Unit)? = null
 
     fun update(next: VpnSnapshot) {
         if (snapshot == next) return
         snapshot = next
-        listener?.invoke(next)
+        if (uiVisible) {
+            listener?.invoke(next)
+        }
     }
 }
 

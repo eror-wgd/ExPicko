@@ -261,9 +261,7 @@ object WireGuardManager {
                     put("userLevel", 8)
                 })
                 put("sniffing", JSONObject().apply {
-                    put("enabled", true)
-                    put("destOverride", JSONArray(listOf("http", "tls")))
-                    put("routeOnly", false)
+                    put("enabled", false)
                 })
             }
         )
@@ -370,6 +368,11 @@ object WireGuardManager {
             put("routing", JSONObject().apply {
                 put("domainStrategy", "AsIs")
                 put("rules", JSONArray().apply {
+                    put(JSONObject().apply {
+                        put("type", "field")
+                        put("ip", JSONArray(cleanDnsIps))
+                        put("outboundTag", "proxy")
+                    })
                     put(JSONObject().apply {
                         put("type", "field")
                         put("ip", privateCidrs)

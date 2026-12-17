@@ -251,7 +251,7 @@ class ExPickoVpnService : VpnService() {
         val vpnDns = settings.optString("vpnDns", "9.9.9.9").trim().ifEmpty { "9.9.9.9" }
         val useHevTun = settings.optBoolean("useHevTun", true)
         val socksPort = settings.optInt("socksPort", 10808)
-        val hevLogLevel = settings.optString("hevTunLogLevel", "warn")
+        val hevLogLevel = settings.optString("hevTunLogLevel", "error")
         val ifaceRaw = settings.optString("vpnInterfaceAddress", "10.10.14.x")
         val tunIp = ifaceRaw.replace("x", "1").substringBefore("/").ifBlank { "10.10.14.1" }
 
@@ -276,6 +276,10 @@ class ExPickoVpnService : VpnService() {
             builder.addAddress("fd00:10:10::1", 64)
             builder.addRoute("::", 0)
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setMetered(false)
+        }
+        builder.setUnderlyingNetworks(null)
 
         val pfd = establishTunWithRetry(builder, "Failed to establish VPN TUN")
         tunPfd = pfd
@@ -283,26 +287,7 @@ class ExPickoVpnService : VpnService() {
         if (useHevTun) {
             controller.startLoop(xrayJson, 0)
             val tproxyConf = File(filesDir, "tproxy.conf")
-            val ipv6Line = if (preferIpv6) "\n                  ipv6: 'fd00:10:10::1'" else ""
-            tproxyConf.writeText(
-                """
-                tunnel:
-                  name: tun0
-                  mtu: $mtu
-                  multi-queue: false
-                  ipv4: $tunIp$ipv6Line
-                socks5:
-                  port: $socksPort
-                  address: 127.0.0.1
-                  udp: 'udp'
-                misc:
-                  task-stack-size: 81920
-                  tcp-buffer-size: 65536
-                  connect-timeout: 5000
-                  read-write-timeout: 60000
-                  log-level: '$hevLogLevel'
-                """.trimIndent()
-            )
+            buildTproxyConfig(tproxyConf, mtu, tunIp, socksPort, hevLogLevel, preferIpv6)
             HevTProxyBridge.start(tproxyConf.absolutePath, pfd.fd)
             useHevTunActive = true
         } else {
@@ -331,8 +316,13 @@ class ExPickoVpnService : VpnService() {
         statsJob = serviceScope.launch {
             var prevRx = 0L
             var prevTx = 0L
+            var prevPollMs = System.currentTimeMillis()
             while (isActive) {
-                delay(2000)
+                delay(if (VpnStateHolder.uiVisible) 2000 else 4000)
+                if (!VpnStateHolder.uiVisible) continue
+                val nowMs = System.currentTimeMillis()
+                val dtSec = maxOf(1L, (nowMs - prevPollMs) / 1000L)
+                prevPollMs = nowMs
                 var totalRx = prevRx
                 var totalTx = prevTx
                 if (useHevTunActive) {
@@ -346,8 +336,8 @@ class ExPickoVpnService : VpnService() {
                     totalRx += downDelta
                     totalTx += upDelta
                 }
-                val rxSpeed = maxOf(0L, (totalRx - prevRx) / 2L)
-                val txSpeed = maxOf(0L, (totalTx - prevTx) / 2L)
+                val rxSpeed = maxOf(0L, (totalRx - prevRx) / dtSec)
+                val txSpeed = maxOf(0L, (totalTx - prevTx) / dtSec)
                 prevRx = totalRx
                 prevTx = totalTx
 
@@ -390,6 +380,8 @@ class ExPickoVpnService : VpnService() {
             misc:
               task-stack-size: 81920
               tcp-buffer-size: 65536
+              udp-recv-buffer-size: 524288
+              udp-copy-buffer-nums: 10
               connect-timeout: 5000
               read-write-timeout: 60000
               log-level: '$hevLogLevel'
@@ -400,7 +392,8 @@ class ExPickoVpnService : VpnService() {
     private suspend fun attachHevTunToRunningXray(
         name: String,
         settings: JSONObject,
-        tunMtuOverride: Int? = null
+        tunMtuOverride: Int? = null,
+        dnsServers: List<String> = emptyList()
     ) {
         val baseMtu = settings.optInt("vpnMtu", 1500).coerceIn(1280, 9000)
         val mtu = (tunMtuOverride?.let { minOf(baseMtu, it) } ?: baseMtu).coerceIn(1280, 9000)
@@ -416,13 +409,29 @@ class ExPickoVpnService : VpnService() {
             .setMtu(mtu)
             .addAddress(tunIp, 24)
             .addRoute("0.0.0.0", 0)
-            .addDnsServer(vpnDns)
             .addDisallowedApplication(packageName)
+
+        val addedDns = LinkedHashSet<String>()
+        for (rawDns in dnsServers) {
+            val host = NetworkProbe.parseHostPort(rawDns, "", 53).first.trim()
+            if (host.isNotEmpty() && (preferIpv6 || !host.contains(':'))) {
+                if (addedDns.add(host)) {
+                    builder.addDnsServer(host)
+                }
+            }
+        }
+        if (addedDns.isEmpty()) {
+            builder.addDnsServer(vpnDns)
+        }
 
         if (preferIpv6) {
             builder.addAddress("fd00:10:10::1", 64)
             builder.addRoute("::", 0)
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setMetered(false)
+        }
+        builder.setUnderlyingNetworks(null)
 
         val pfd = establishTunWithRetry(builder, "Failed to establish VPN TUN")
         tunPfd = pfd
@@ -479,7 +488,12 @@ class ExPickoVpnService : VpnService() {
 
             if (tunnelEstablished) {
                 val wgMtu = WireGuardManager.parseConf(rawConf).mtu.coerceIn(1280, 1420)
-                attachHevTunToRunningXray(name, wgSettings, tunMtuOverride = wgMtu)
+                attachHevTunToRunningXray(
+                    name = name,
+                    settings = wgSettings,
+                    tunMtuOverride = wgMtu,
+                    dnsServers = cleanDnsList
+                )
                 if (operationSeq.get() != opId) return
                 startForegroundCompat(
                     "ExPickoVPN · $name",
@@ -663,20 +677,22 @@ class ExPickoVpnService : VpnService() {
         wgFallback: Boolean,
         isSecret: Boolean
     ) {
-        // Verify reachability BEFORE opening Android TUN so unreachable DNS/DoH never triggers ERR_NETWORK_CHANGED or fake-connects
-        val reachable = if (mode == "DOH") {
-            NetworkProbe.probeDohReachable(dohUrl)
+        // Verify reachability and rank endpoints BEFORE opening Android TUN so dead IPv6/secondary servers never stall queries
+        val activeServers: List<Pair<String, Int>>
+        if (mode == "DOH") {
+            if (!NetworkProbe.probeDohReachable(dohUrl)) {
+                throw IllegalStateException("DoH server unreachable")
+            }
+            activeServers = emptyList()
         } else {
-            NetworkProbe.probeDnsReachable(dnsServers)
-        }
-        if (!reachable) {
-            throw IllegalStateException(
-                if (mode == "DOH") "DoH server unreachable"
-                else "DNS server unreachable"
-            )
+            val ranked = NetworkProbe.probeHealthyDnsRanked(dnsServers)
+            if (ranked.isEmpty()) {
+                throw IllegalStateException("DNS server unreachable")
+            }
+            activeServers = ranked
         }
 
-        val hasIpv6Dns = dnsServers.any { it.first.contains(':') }
+        val hasIpv6Dns = activeServers.any { it.first.contains(':') }
         val builder = Builder()
             .setSession(name)
             .setMtu(1500)
@@ -705,7 +721,7 @@ class ExPickoVpnService : VpnService() {
             tunPfd = pfd,
             mode = mode,
             dohUrl = dohUrl,
-            dnsServers = dnsServers
+            dnsServers = activeServers
         )
         dnsLoop = loop
 
@@ -717,7 +733,7 @@ class ExPickoVpnService : VpnService() {
         } else if (mode == "DOH") {
             dohUrl ?: "DoH"
         } else {
-            dnsServers.firstOrNull()?.let { "${it.first}:${it.second}" } ?: "9.9.9.9"
+            activeServers.firstOrNull()?.let { "${it.first}:${it.second}" } ?: "9.9.9.9"
         }
 
         startForegroundCompat(
@@ -743,12 +759,17 @@ class ExPickoVpnService : VpnService() {
         statsJob = serviceScope.launch {
             var prevRx = 0L
             var prevTx = 0L
+            var prevPollMs = System.currentTimeMillis()
             while (isActive) {
-                delay(2000)
+                delay(if (VpnStateHolder.uiVisible) 2000 else 4000)
+                if (!VpnStateHolder.uiVisible) continue
+                val nowMs = System.currentTimeMillis()
+                val dtSec = maxOf(1L, (nowMs - prevPollMs) / 1000L)
+                prevPollMs = nowMs
                 val rx = loop.rxBytes.get()
                 val tx = loop.txBytes.get()
-                val rxSpeed = maxOf(0L, (rx - prevRx) / 2L)
-                val txSpeed = maxOf(0L, (tx - prevTx) / 2L)
+                val rxSpeed = maxOf(0L, (rx - prevRx) / dtSec)
+                val txSpeed = maxOf(0L, (tx - prevTx) / dtSec)
                 prevRx = rx
                 prevTx = tx
                 VpnStateHolder.update(
