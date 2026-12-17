@@ -38,7 +38,7 @@ export interface WireGuardData {
 }
 
 export interface DnsData {
-  primary: string;
+  primary?: string;
   secondary?: string;
   primaryIpv6?: string;
   secondaryIpv6?: string;

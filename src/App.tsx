@@ -33,8 +33,11 @@ import {
 } from './utils/nativeBridge.ts';
 import {
   applyCountryFromName,
+  detectWgAddressFamilies,
   extractHostPortFromDns,
   extractJsonConfigMetadata,
+  isIpv6EndpointOrCidr,
+  normalizeDnsEndpoint,
   parseSubscriptionPayload,
 } from './utils/parsers.ts';
 import {EXPRESS_THEMES, getAppIconOption} from './utils/themes.ts';
@@ -524,10 +527,14 @@ function AppContent() {
             ].filter((x): x is string => Boolean(x && x.trim()));
             body = {mode: 'dns', host: cfg.host, port: cfg.port || 53, dnsEndpoints};
           } else if (cfg.protocol === 'WireGuard') {
-            const firstDns = (cfg.wireguard?.dns || '1.1.1.1')
+            const {hasV4, hasV6} = detectWgAddressFamilies(cfg.wireguard?.address || '10.0.0.2/32');
+            const fallbackWgDns = hasV6 && !hasV4 ? '[2620:fe::fe]:53' : '9.9.9.9';
+            const firstDns = (cfg.wireguard?.dns || fallbackWgDns)
               .split(',')[0]
               .trim();
-            const {host: fbHost, port: fbPort} = extractHostPortFromDns(firstDns);
+            const {host: fbHost, port: fbPort} = extractHostPortFromDns(
+              normalizeDnsEndpoint(firstDns, isIpv6EndpointOrCidr(firstDns))
+            );
             body = {
               mode: 'wireguard',
               host: cfg.host,
@@ -792,10 +799,6 @@ function AppContent() {
 
     if (selectedConfig.protocol === 'WireGuard') {
       const result = await pingSingleConfig(selectedConfig);
-      const wgDns =
-        (selectedConfig.wireguard?.dns || '1.1.1.1')
-          .split(',')[0]
-          .trim() || '1.1.1.1';
       const fellBackToDns = !result.ok || result.usedDnsFallback;
 
       setConnection({
@@ -803,7 +806,7 @@ function AppContent() {
         configId: selectedConfig.id,
         connectedAt: Date.now(),
         wgFallbackToDns: fellBackToDns,
-        activeDnsUsed: wgDns,
+        activeDnsUsed: null,
         rxBytes: 0,
         txBytes: 0,
         rxSpeedBps: 0,
@@ -813,19 +816,13 @@ function AppContent() {
     }
 
     await pingSingleConfig(selectedConfig);
-    const activeDns =
-      selectedConfig.protocol === 'DNS'
-        ? selectedConfig.dns?.primary || selectedConfig.host
-        : selectedConfig.protocol === 'DoH'
-          ? selectedConfig.host
-          : null;
 
     setConnection({
       status: 'connected',
       configId: selectedConfig.id,
       connectedAt: Date.now(),
       wgFallbackToDns: false,
-      activeDnsUsed: activeDns,
+      activeDnsUsed: null,
       rxBytes: 0,
       txBytes: 0,
       rxSpeedBps: 0,

@@ -235,7 +235,7 @@ export async function nativePing(
       dnsPrimaryIpv6: cfg.dns?.primaryIpv6 || '',
       dnsSecondaryIpv6: cfg.dns?.secondaryIpv6 || '',
       dnsEndpoints,
-      wgDns: cfg.wireguard?.dns || '9.9.9.9',
+      wgDns: cfg.wireguard?.dns || '',
       xrayProbeJson,
     };
     const resRaw = await invokeNativeAsync(

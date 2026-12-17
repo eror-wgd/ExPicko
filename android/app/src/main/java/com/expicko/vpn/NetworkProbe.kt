@@ -132,15 +132,14 @@ object NetworkProbe {
                 }
                 protocol == "WireGuard" -> {
                     val rawConf = req.optString("rawContent")
-                    val wgDnsArg = req.optString("wgDns", "9.9.9.9")
+                    val wgDnsArg = req.optString("wgDns", "")
                         .split(",")
                         .map { it.trim() }
                         .filter { it.isNotEmpty() }
-                        .ifEmpty { listOf("9.9.9.9") }
                     val dnsList = if (rawConf.isNotBlank()) {
                         WireGuardManager.extractDnsServers(rawConf, wgDnsArg)
                     } else {
-                        wgDnsArg
+                        wgDnsArg.ifEmpty { listOf("9.9.9.9") }
                     }
 
                     var realDelay = -1L
@@ -260,7 +259,6 @@ object NetworkProbe {
 
         return endpoints.indices
             .filter { latencies.get(it) > 0L }
-            .sortedBy { latencies.get(it) }
             .map { endpoints[it] }
     }
 

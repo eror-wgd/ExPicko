@@ -28,6 +28,11 @@ import {
 } from '../utils/nativeBridge.ts';
 import {
   autoParseClipboardOrFile,
+  detectWgAddressFamilies,
+  extractHostPortFromDns,
+  filterWireGuardAllowedIps,
+  filterWireGuardDns,
+  isIpv6EndpointOrCidr,
   normalizeDnsEndpoint,
   parseJsonConfigText,
   parseV2rayUri,
@@ -108,13 +113,13 @@ export function AddConfigModals({
   const [wgPublicKey, setWgPublicKey] = useState('');
   const [wgAddress, setWgAddress] = useState('10.0.0.2/32');
   const [wgDns, setWgDns] = useState('9.9.9.9');
-  const [wgMtu, setWgMtu] = useState('1420');
+  const [wgMtu, setWgMtu] = useState('1280');
   const [wgPeers, setWgPeers] = useState<WireGuardPeer[]>([
     {
       publicKey: '',
       presharedKey: '',
       endpoint: '',
-      allowedIPs: '0.0.0.0/0, ::/0',
+      allowedIPs: '0.0.0.0/0',
       persistentKeepalive: 25,
     },
   ]);
@@ -152,13 +157,13 @@ export function AddConfigModals({
       setWgPublicKey(pair.publicKey);
       setWgAddress('10.0.0.2/32');
       setWgDns('9.9.9.9');
-      setWgMtu('1420');
+      setWgMtu('1280');
       setWgPeers([
         {
           publicKey: '',
           presharedKey: '',
           endpoint: '',
-          allowedIPs: '0.0.0.0/0, ::/0',
+          allowedIPs: '0.0.0.0/0',
           persistentKeepalive: 25,
         },
       ]);
@@ -192,7 +197,7 @@ export function AddConfigModals({
         setDnsName(editingConfig.name);
         setDnsCountry(editingConfig.countryCode);
         setDnsSecret(editingConfig.secret);
-        setDnsPrimary(editingConfig.dns.primary);
+        setDnsPrimary(editingConfig.dns.primary || '');
         setDnsSecondary(editingConfig.dns.secondary || '');
         setDnsPrimaryV6(editingConfig.dns.primaryIpv6 || '');
         setDnsSecondaryV6(editingConfig.dns.secondaryIpv6 || '');
@@ -355,26 +360,37 @@ export function AddConfigModals({
       onShowToast(t.invalidFormat, true);
       return;
     }
-    const cleanPeers = wgPeers.filter((p) => p.publicKey.trim());
+    const resolvedAddress = wgAddress.trim() || '10.0.0.2/32';
+    const {hasV4, hasV6} = detectWgAddressFamilies(resolvedAddress);
+    const cleanPeers = wgPeers
+      .filter((p) => p.publicKey.trim())
+      .map((p) => ({
+        ...p,
+        allowedIPs: filterWireGuardAllowedIps(p.allowedIPs, resolvedAddress),
+      }));
+    const filteredDns = filterWireGuardDns(wgDns, resolvedAddress);
     const wgData = {
       privateKey: wgPrivateKey.trim(),
       publicKey: deriveWireGuardPublicKey(wgPrivateKey.trim()) || wgPublicKey.trim(),
-      address: wgAddress.trim() || '10.0.0.2/32',
-      dns: wgDns.trim() || '9.9.9.9',
+      address: resolvedAddress,
+      dns: filteredDns,
       mtu: wgMtu.trim() ? parseInt(wgMtu.trim(), 10) || undefined : undefined,
       peers: cleanPeers,
     };
     const rawContent = serializeWireGuardConfig(wgCountry, wgSecret, wgData);
     const ep = cleanPeers[0]?.endpoint || '';
     const epMatch = ep.match(/^(\[[^\]]+\]|[^:]+):(\d+)$/);
-    const firstDns = wgData.dns.split(',')[0].trim();
-    const firstDnsHost = firstDns.split(':')[0].replace(/^\[|\]$/g, '') || '9.9.9.9';
+    const fallbackDns = hasV6 && !hasV4 ? '[2620:fe::fe]:53' : '9.9.9.9';
+    const firstDns = (filteredDns || fallbackDns).split(',')[0].trim();
+    const firstDnsParsed = extractHostPortFromDns(
+      normalizeDnsEndpoint(firstDns, isIpv6EndpointOrCidr(firstDns))
+    );
     const host = ep
       ? epMatch
         ? epMatch[1].replace(/^\[|\]$/g, '')
         : ep
-      : firstDnsHost;
-    const port = ep ? (epMatch ? parseInt(epMatch[2], 10) || 51820 : 51820) : 53;
+      : firstDnsParsed.host;
+    const port = ep ? (epMatch ? parseInt(epMatch[2], 10) || 51820 : 51820) : firstDnsParsed.port;
 
     if (mode === 'edit_config' && editingConfig) {
       onUpdateConfig({
@@ -411,11 +427,11 @@ export function AddConfigModals({
   };
 
   const handleSaveManualDns = () => {
-    if (!dnsPrimary.trim()) {
+    if (!dnsPrimary.trim() && !dnsPrimaryV6.trim()) {
       onShowToast(t.invalidFormat, true);
       return;
     }
-    const primary = normalizeDnsEndpoint(dnsPrimary, false);
+    const primary = dnsPrimary.trim() ? normalizeDnsEndpoint(dnsPrimary, false) : undefined;
     const secondary = dnsSecondary.trim() ? normalizeDnsEndpoint(dnsSecondary, false) : undefined;
     const primaryIpv6 = dnsPrimaryV6.trim() ? normalizeDnsEndpoint(dnsPrimaryV6, true) : undefined;
     const secondaryIpv6 = dnsSecondaryV6.trim()
@@ -424,9 +440,7 @@ export function AddConfigModals({
 
     const dnsData = {primary, secondary, primaryIpv6, secondaryIpv6};
     const rawContent = serializeDnsConfig(dnsCountry, dnsSecret, dnsData);
-    const parts = primary.split(':');
-    const host = parts[0];
-    const port = parseInt(parts[1] || '53', 10) || 53;
+    const {host, port} = extractHostPortFromDns(primary || primaryIpv6 || '9.9.9.9:53');
 
     if (mode === 'edit_config' && editingConfig) {
       onUpdateConfig({
@@ -1011,18 +1025,23 @@ export function AddConfigModals({
                   </span>
                   <button
                     type="button"
-                    onClick={() =>
+                    onClick={() => {
+                      const {hasV4, hasV6} = detectWgAddressFamilies(wgAddress);
+                      const defaultAllowed = [
+                        ...(hasV4 ? ['0.0.0.0/0'] : []),
+                        ...(hasV6 ? ['::/0'] : []),
+                      ].join(', ');
                       setWgPeers((prev) => [
                         ...prev,
                         {
                           publicKey: '',
                           presharedKey: '',
                           endpoint: '',
-                          allowedIPs: '0.0.0.0/0, ::/0',
+                          allowedIPs: defaultAllowed,
                           persistentKeepalive: 25,
                         },
-                      ])
-                    }
+                      ]);
+                    }}
                     className="min-h-[34px] px-3 rounded-lg bg-black/5 dark:bg-white/10 text-xs font-medium text-slate-800 dark:text-slate-100 flex items-center gap-1 cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />

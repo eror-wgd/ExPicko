@@ -74,6 +74,64 @@ export function extractHostPortFromDns(endpoint: string): {host: string; port: n
   return {host: trimmed, port: 53};
 }
 
+export function isIpv6EndpointOrCidr(raw: string): boolean {
+  const clean = raw.trim();
+  if (!clean) return false;
+  if (clean.startsWith('[')) return true;
+  const colonCount = (clean.match(/:/g) || []).length;
+  return colonCount >= 2;
+}
+
+export function detectWgAddressFamilies(addressList: string): {hasV4: boolean; hasV6: boolean} {
+  const tokens = addressList
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  let hasV4 = false;
+  let hasV6 = false;
+  for (const tok of tokens) {
+    if (isIpv6EndpointOrCidr(tok)) hasV6 = true;
+    else hasV4 = true;
+  }
+  if (!hasV4 && !hasV6) {
+    hasV4 = true;
+  }
+  return {hasV4, hasV6};
+}
+
+export function filterWireGuardAllowedIps(rawAllowed: string, addressList: string): string {
+  const {hasV4, hasV6} = detectWgAddressFamilies(addressList);
+  const defaultAllowed = [
+    ...(hasV4 ? ['0.0.0.0/0'] : []),
+    ...(hasV6 ? ['::/0'] : []),
+  ].join(', ');
+  const tokens = rawAllowed
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (tokens.length === 0) return defaultAllowed;
+  const filtered = tokens.filter((tok) => {
+    const isV6 = isIpv6EndpointOrCidr(tok);
+    return (hasV6 && isV6) || (hasV4 && !isV6);
+  });
+  return filtered.length > 0 ? filtered.join(', ') : defaultAllowed;
+}
+
+export function filterWireGuardDns(rawDns: string, addressList: string): string {
+  const {hasV4, hasV6} = detectWgAddressFamilies(addressList);
+  const tokens = rawDns
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (tokens.length === 0) return '';
+  return tokens
+    .filter((tok) => {
+      const isV6 = isIpv6EndpointOrCidr(tok);
+      return (hasV6 && isV6) || (hasV4 && !isV6);
+    })
+    .join(', ');
+}
+
 export function serializeWireGuardConfig(countryCode: string, secret: boolean, wg: WireGuardData): string {
   const lines: string[] = [
     `#countery:${countryCode.toUpperCase()}`,
@@ -83,7 +141,8 @@ export function serializeWireGuardConfig(countryCode: string, secret: boolean, w
     `PrivateKey = ${wg.privateKey}`,
     `Address = ${wg.address}`,
   ];
-  if (wg.dns.trim()) lines.push(`DNS = ${wg.dns.trim()}`);
+  const filteredDns = filterWireGuardDns(wg.dns, wg.address);
+  if (filteredDns) lines.push(`DNS = ${filteredDns}`);
   if (wg.mtu && wg.mtu > 0) lines.push(`MTU = ${wg.mtu}`);
 
   for (const peer of wg.peers) {
@@ -92,7 +151,8 @@ export function serializeWireGuardConfig(countryCode: string, secret: boolean, w
     lines.push('[Peer]');
     lines.push(`PublicKey = ${peer.publicKey}`);
     if (peer.presharedKey?.trim()) lines.push(`PresharedKey = ${peer.presharedKey.trim()}`);
-    if (peer.allowedIPs.trim()) lines.push(`AllowedIPs = ${peer.allowedIPs.trim()}`);
+    const filteredAllowed = filterWireGuardAllowedIps(peer.allowedIPs, wg.address);
+    if (filteredAllowed) lines.push(`AllowedIPs = ${filteredAllowed}`);
     if (peer.endpoint.trim()) lines.push(`Endpoint = ${peer.endpoint.trim()}`);
     if (peer.persistentKeepalive && peer.persistentKeepalive > 0) {
       lines.push(`PersistentKeepalive = ${peer.persistentKeepalive}`);
@@ -106,10 +166,12 @@ export function serializeDnsConfig(countryCode: string, secret: boolean, dns: Dn
     `#countery:${countryCode.toUpperCase()}`,
     `#secret:${secret ? 'ON' : 'OFF'}`,
     '',
-    `Primary: ${normalizeDnsEndpoint(dns.primary)}`,
   ];
+  if (dns.primary?.trim()) {
+    lines.push(`Primary: ${normalizeDnsEndpoint(dns.primary, false)}`);
+  }
   if (dns.secondary?.trim()) {
-    lines.push(`Secondary: ${normalizeDnsEndpoint(dns.secondary)}`);
+    lines.push(`Secondary: ${normalizeDnsEndpoint(dns.secondary, false)}`);
   }
   if (dns.primaryIpv6?.trim()) {
     lines.push(`PrimaryIPV6: ${normalizeDnsEndpoint(dns.primaryIpv6, true)}`);
@@ -164,17 +226,23 @@ export function parseWireGuardText(text: string, customName?: string): ParseResu
   let address = '';
   let dns = '';
   let mtu: number | undefined;
-  const peers: WireGuardPeer[] = [];
+  const rawPeers: Array<{
+    publicKey: string;
+    presharedKey?: string;
+    endpoint: string;
+    allowedIPs: string;
+    persistentKeepalive?: number;
+  }> = [];
   let currentPeer: Partial<WireGuardPeer> | null = null;
   let nameFromComment = '';
 
   const flushPeer = () => {
     if (currentPeer && currentPeer.publicKey?.trim()) {
-      peers.push({
+      rawPeers.push({
         publicKey: currentPeer.publicKey.trim(),
         presharedKey: currentPeer.presharedKey,
         endpoint: currentPeer.endpoint || '',
-        allowedIPs: currentPeer.allowedIPs || '0.0.0.0/0, ::/0',
+        allowedIPs: currentPeer.allowedIPs || '',
         persistentKeepalive: currentPeer.persistentKeepalive,
       });
     }
@@ -234,8 +302,19 @@ export function parseWireGuardText(text: string, customName?: string): ParseResu
     return {ok: false, error: 'INVALID_FORMAT'};
   }
 
-  const firstDns = (dns || '9.9.9.9').split(',')[0].trim();
-  const {host: dnsHost, port: dnsPort} = extractHostPortFromDns(normalizeDnsEndpoint(firstDns));
+  const resolvedAddress = address.trim() || '10.0.0.2/32';
+  const {hasV4, hasV6} = detectWgAddressFamilies(resolvedAddress);
+  const peers: WireGuardPeer[] = rawPeers.map((p) => ({
+    ...p,
+    allowedIPs: filterWireGuardAllowedIps(p.allowedIPs, resolvedAddress),
+  }));
+  const filteredDns = filterWireGuardDns(dns, resolvedAddress);
+
+  const fallbackDns = hasV6 && !hasV4 ? '[2620:fe::fe]:53' : '9.9.9.9';
+  const firstDns = (filteredDns || fallbackDns).split(',')[0].trim();
+  const {host: dnsHost, port: dnsPort} = extractHostPortFromDns(
+    normalizeDnsEndpoint(firstDns, isIpv6EndpointOrCidr(firstDns))
+  );
 
   const firstEndpoint = peers[0]?.endpoint || '';
   const epMatch = firstEndpoint.match(/^(\[[^\]]+\]|[^:]+):(\d+)$/);
@@ -249,8 +328,8 @@ export function parseWireGuardText(text: string, customName?: string): ParseResu
   const wgData: WireGuardData = {
     privateKey,
     publicKey: deriveWireGuardPublicKey(privateKey) || undefined,
-    address: address || '10.0.0.2/32',
-    dns: dns || '9.9.9.9',
+    address: resolvedAddress,
+    dns: filteredDns,
     mtu,
     peers,
   };
@@ -313,13 +392,13 @@ export function parseDnsText(text: string, customName?: string): ParseResult {
     else if (field === 'secondaryipv6') secondaryIpv6 = normalizeDnsEndpoint(val, true);
   }
 
-  if (!primary) {
+  if (!primary && !primaryIpv6) {
     return {ok: false, error: 'INVALID_FORMAT'};
   }
 
-  const {host, port} = extractHostPortFromDns(primary);
+  const {host, port} = extractHostPortFromDns(primary || primaryIpv6);
   const dnsData: DnsData = {
-    primary,
+    primary: primary || undefined,
     secondary: secondary || undefined,
     primaryIpv6: primaryIpv6 || undefined,
     secondaryIpv6: secondaryIpv6 || undefined,
@@ -964,13 +1043,23 @@ export function autoParseClipboardOrFile(rawInput: string, fileName?: string): P
   const hasV2rayUris = /(?:vless|vmess|trojan):\/\//i.test(trimmed);
   const wgInterfaceMatches = trimmed.match(/^\s*\[Interface\]\s*$/gim) || [];
   const dnsPrimaryMatches = trimmed.match(/^\s*Primary\s*:/gim) || [];
+  const dnsPrimaryV6Matches = trimmed.match(/^\s*PrimaryIPV6\s*:/gim) || [];
 
-  if (wgInterfaceMatches.length === 1 && dnsPrimaryMatches.length === 0 && !hasV2rayUris) {
+  if (
+    wgInterfaceMatches.length === 1 &&
+    dnsPrimaryMatches.length === 0 &&
+    dnsPrimaryV6Matches.length === 0 &&
+    !hasV2rayUris
+  ) {
     const wgRes = parseWireGuardText(trimmed, cleanFileName);
     if (wgRes.ok) return wgRes;
   }
 
-  if (dnsPrimaryMatches.length === 1 && wgInterfaceMatches.length === 0 && !hasV2rayUris) {
+  if (
+    (dnsPrimaryMatches.length === 1 || (dnsPrimaryMatches.length === 0 && dnsPrimaryV6Matches.length === 1)) &&
+    wgInterfaceMatches.length === 0 &&
+    !hasV2rayUris
+  ) {
     const dnsRes = parseDnsText(trimmed, cleanFileName);
     if (dnsRes.ok) return dnsRes;
   }
@@ -1090,7 +1179,7 @@ export function autoParseClipboardOrFile(rawInput: string, fileName?: string): P
         activeBlock.lines.some((l) => /^#\s*name\s*[:=]/i.test(l.trim()));
       const activeHasBody =
         activeBlock !== null &&
-        activeBlock.lines.some((l) => /^(\[Interface\]|Primary\s*:)/i.test(l.trim()));
+        activeBlock.lines.some((l) => /^(\[Interface\]|(?:Primary|PrimaryIPV6)\s*:)/i.test(l.trim()));
 
       // Only flush an open block if the header would conflict with an already-seen header on that block
       const startsNewConfigHeader =

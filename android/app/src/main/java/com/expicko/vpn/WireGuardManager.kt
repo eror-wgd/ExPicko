@@ -24,15 +24,31 @@ object WireGuardManager {
         val peers: List<ParsedPeer>
     )
 
+    private fun isIpv6LiteralOrCidr(value: String): Boolean {
+        val clean = value.trim()
+        return clean.contains(':')
+    }
+
+    private fun filterByAddressFamily(
+        items: List<String>,
+        allowV4: Boolean,
+        allowV6: Boolean
+    ): List<String> {
+        return items.filter { entry ->
+            val isV6 = isIpv6LiteralOrCidr(entry)
+            (allowV6 && isV6) || (allowV4 && !isV6)
+        }
+    }
+
     fun parseConf(rawConf: String): ParsedWireGuard {
         var currentSection = ""
         var privateKey = ""
         val addresses = mutableListOf<String>()
         val dnsServers = mutableListOf<String>()
-        var mtu = 1380
+        var mtu = 1280
         var reserved: List<Int>? = null
 
-        val peers = mutableListOf<ParsedPeer>()
+        val rawPeers = mutableListOf<ParsedPeer>()
         var peerPub = ""
         var peerPsk = ""
         var peerEp = ""
@@ -41,12 +57,12 @@ object WireGuardManager {
 
         fun flushPeer() {
             if (currentSection == "[peer]" && peerPub.isNotBlank() && peerEp.isNotBlank()) {
-                peers.add(
+                rawPeers.add(
                     ParsedPeer(
                         publicKey = peerPub.trim(),
                         presharedKey = peerPsk.trim(),
                         endpoint = peerEp.trim(),
-                        allowedIPs = if (peerAllowed.isEmpty()) listOf("0.0.0.0/0", "::/0") else peerAllowed.toList(),
+                        allowedIPs = peerAllowed.toList(),
                         persistentKeepalive = peerKeepalive.coerceIn(0, 600)
                     )
                 )
@@ -131,13 +147,34 @@ object WireGuardManager {
         }
         flushPeer()
 
+        val finalAddresses = if (addresses.isEmpty()) listOf("10.0.0.2/32") else addresses.toList()
+        val hasV4Addr = finalAddresses.any { !it.contains(':') }
+        val hasV6Addr = finalAddresses.any { it.contains(':') }
+
+        val defaultAllowed = buildList {
+            if (hasV4Addr) add("0.0.0.0/0")
+            if (hasV6Addr) add("::/0")
+        }.ifEmpty { listOf("0.0.0.0/0") }
+
+        val finalPeers = rawPeers.map { p ->
+            val filteredAllowed = if (p.allowedIPs.isEmpty()) {
+                defaultAllowed
+            } else {
+                filterByAddressFamily(p.allowedIPs, allowV4 = hasV4Addr, allowV6 = hasV6Addr)
+                    .ifEmpty { defaultAllowed }
+            }
+            p.copy(allowedIPs = filteredAllowed)
+        }
+
+        val filteredDns = filterByAddressFamily(dnsServers, allowV4 = hasV4Addr, allowV6 = hasV6Addr)
+
         return ParsedWireGuard(
             privateKey = privateKey,
-            addresses = if (addresses.isEmpty()) listOf("10.0.0.2/32") else addresses,
-            dnsServers = if (dnsServers.isEmpty()) listOf("9.9.9.9") else dnsServers,
+            addresses = finalAddresses,
+            dnsServers = filteredDns,
             mtu = mtu,
             reserved = reserved,
-            peers = peers
+            peers = finalPeers
         )
     }
 
@@ -165,22 +202,30 @@ object WireGuardManager {
 
     fun extractDnsServers(rawConf: String, fallback: List<String> = listOf("9.9.9.9")): List<String> {
         val parsed = parseConf(rawConf)
+        val hasV4 = parsed.addresses.any { !it.contains(':') }
+        val hasV6 = parsed.addresses.any { it.contains(':') }
         val hasExplicitDns = rawConf.lines().any { line ->
             val clean = line.substringBefore("#").trim().lowercase()
             clean.startsWith("dns") && clean.contains("=") && clean.substringAfter("=").trim().isNotEmpty()
         }
-        return if (hasExplicitDns && parsed.dnsServers.isNotEmpty()) {
+        val rawResult = if (hasExplicitDns && parsed.dnsServers.isNotEmpty()) {
             parsed.dnsServers
-        } else if (fallback.isNotEmpty()) {
-            fallback
         } else {
-            parsed.dnsServers
+            val filteredFallback = filterByAddressFamily(fallback, allowV4 = hasV4, allowV6 = hasV6)
+            if (filteredFallback.isNotEmpty()) {
+                filteredFallback
+            } else if (hasV6 && !hasV4) {
+                listOf("2620:fe::fe")
+            } else {
+                listOf("9.9.9.9")
+            }
         }
+        return filterByAddressFamily(rawResult, allowV4 = hasV4, allowV6 = hasV6)
     }
 
     fun buildOfficialConfigText(
         rawConf: String,
-        preferIpv6: Boolean,
+        @Suppress("UNUSED_PARAMETER") preferIpv6: Boolean,
         fallbackDns: List<String> = listOf("9.9.9.9")
     ): String {
         val parsed = parseConf(rawConf)
@@ -188,21 +233,18 @@ object WireGuardManager {
             throw IllegalStateException("WireGuard config missing PrivateKey or dialable Peer")
         }
 
-        val effectiveAddrs = if (preferIpv6) {
-            parsed.addresses
-        } else {
-            parsed.addresses.filter { !it.contains(':') }.ifEmpty { parsed.addresses }
-        }
+        val hasV4 = parsed.addresses.any { !it.contains(':') }
+        val hasV6 = parsed.addresses.any { it.contains(':') }
 
+        val effectiveAddrs = parsed.addresses
         val rawDnsHosts = extractDnsServers(rawConf, fallbackDns)
-            .map { NetworkProbe.parseHostPort(it, "9.9.9.9", 53).first.trim() }
+            .map { NetworkProbe.parseHostPort(it, if (hasV6 && !hasV4) "2620:fe::fe" else "9.9.9.9", 53).first.trim() }
             .filter { it.isNotEmpty() }
             .distinct()
-        val effectiveDns = if (preferIpv6) {
-            rawDnsHosts
-        } else {
-            rawDnsHosts.filter { !it.contains(':') }.ifEmpty { rawDnsHosts }
-        }.ifEmpty { listOf("9.9.9.9") }
+        val effectiveDns = filterByAddressFamily(rawDnsHosts, allowV4 = hasV4, allowV6 = hasV6)
+            .ifEmpty {
+                if (hasV6 && !hasV4) listOf("2620:fe::fe") else listOf("9.9.9.9")
+            }
 
         val sb = StringBuilder()
         sb.append("[Interface]\n")
@@ -217,11 +259,13 @@ object WireGuardManager {
             val (_, port) = NetworkProbe.parseHostPort(resolvedEndpoint, "", 0)
             if (port !in 1..65535) continue
 
-            val effectiveAllowed = if (preferIpv6) {
-                peer.allowedIPs
-            } else {
-                peer.allowedIPs.filter { !it.contains(':') }.ifEmpty { peer.allowedIPs }
-            }
+            val defaultAllowed = buildList {
+                if (hasV4) add("0.0.0.0/0")
+                if (hasV6) add("::/0")
+            }.ifEmpty { listOf("0.0.0.0/0") }
+
+            val effectiveAllowed = filterByAddressFamily(peer.allowedIPs, allowV4 = hasV4, allowV6 = hasV6)
+                .ifEmpty { defaultAllowed }
 
             sb.append("\n[Peer]\n")
             sb.append("PublicKey = ").append(peer.publicKey.trim()).append('\n')
@@ -240,6 +284,8 @@ object WireGuardManager {
     fun buildProbeJson(rawConf: String): String {
         val parsed = parseConf(rawConf)
         if (!isValidCurve25519Key(parsed.privateKey)) return ""
+        val hasV4 = parsed.addresses.any { !it.contains(':') }
+        val hasV6 = parsed.addresses.any { it.contains(':') }
         val validPeers = parsed.peers.filter { p ->
             isValidCurve25519Key(p.publicKey) &&
                 NetworkProbe.parseHostPort(p.endpoint, "", 0).let { (h, port) ->
@@ -275,15 +321,25 @@ object WireGuardManager {
             put("peers", peersArr)
         }
 
-        val cleanDnsIps = parsed.dnsServers.map { ep ->
-            NetworkProbe.parseHostPort(ep, "1.1.1.1", 53).first
-        }.filter { !it.contains(':') }.plus("1.1.1.1").distinct()
+        val cleanDnsIps = filterByAddressFamily(
+            parsed.dnsServers.map { ep -> NetworkProbe.parseHostPort(ep, "1.1.1.1", 53).first },
+            allowV4 = hasV4,
+            allowV6 = hasV6
+        ).ifEmpty {
+            if (hasV6 && !hasV4) listOf("2606:4700:4700::1111") else listOf("1.1.1.1")
+        }.distinct()
+
+        val queryStrategy = when {
+            hasV4 && hasV6 -> "UseIP"
+            hasV6 -> "UseIPv6"
+            else -> "UseIPv4"
+        }
 
         return JSONObject().apply {
             put("log", JSONObject().apply { put("loglevel", "none") })
             put("dns", JSONObject().apply {
                 put("servers", JSONArray(cleanDnsIps))
-                put("queryStrategy", "UseIPv4")
+                put("queryStrategy", queryStrategy)
             })
             put("outbounds", JSONArray().apply {
                 put(JSONObject().apply {
@@ -301,10 +357,12 @@ object WireGuardManager {
             throw IllegalStateException("WireGuard config missing PrivateKey or dialable Peer")
         }
 
+        val hasV4 = parsed.addresses.any { !it.contains(':') }
+        val hasV6 = parsed.addresses.any { it.contains(':') }
+
         val socksPort = settings.optInt("socksPort", 10808)
         val httpPort = settings.optInt("httpPort", 10809)
         val addHttp = settings.optBoolean("addHttpProxyToVpn", false)
-        val preferIpv6 = settings.optBoolean("preferIpv6", false)
         val useHevTun = settings.optBoolean("useHevTun", true)
 
         val inbounds = JSONArray()
@@ -382,14 +440,18 @@ object WireGuardManager {
         }
 
         val rawDnsIps = parsed.dnsServers.map { ep ->
-            NetworkProbe.parseHostPort(ep, "9.9.9.9", 53).first
+            NetworkProbe.parseHostPort(ep, if (hasV6 && !hasV4) "2620:fe::fe" else "9.9.9.9", 53).first
         }.distinct()
-        val filteredDnsIps = if (preferIpv6) {
-            rawDnsIps
-        } else {
-            rawDnsIps.filter { !it.contains(':') }.ifEmpty { rawDnsIps }
+        val cleanDnsIps = filterByAddressFamily(rawDnsIps, allowV4 = hasV4, allowV6 = hasV6)
+            .ifEmpty {
+                if (hasV6 && !hasV4) listOf("2620:fe::fe") else listOf("9.9.9.9")
+            }
+
+        val queryStrategy = when {
+            hasV4 && hasV6 -> "UseIP"
+            hasV6 -> "UseIPv6"
+            else -> "UseIPv4"
         }
-        val cleanDnsIps = filteredDnsIps.ifEmpty { listOf("9.9.9.9") }
 
         val privateCidrs = JSONArray(
             listOf(
@@ -426,7 +488,7 @@ object WireGuardManager {
             })
             put("dns", JSONObject().apply {
                 put("servers", JSONArray(cleanDnsIps))
-                put("queryStrategy", if (preferIpv6) "UseIP" else "UseIPv4")
+                put("queryStrategy", queryStrategy)
             })
             put("inbounds", inbounds)
             put("outbounds", outbounds)

@@ -123,6 +123,8 @@ class LocalDnsTunnelLoop(
     private var tunReaderThread: Thread? = null
     private var nioSelectorThread: Thread? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
+    private var lastBoundNetworkHandle: Long? = null
 
     // Lazy fallback / DoH executors (zero memory/thread allocation when UDP DNS works normally)
     private val fallbackExecutor by lazy {
@@ -225,15 +227,24 @@ class LocalDnsTunnelLoop(
     private fun registerNetworkEpochWatcher() {
         try {
             val cm = vpnService.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            lastBoundNetworkHandle = cm.activeNetwork?.networkHandle
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    needsChannelRebind.set(true)
-                    nioSelector?.wakeup()
+                    val handle = network.networkHandle
+                    val prev = lastBoundNetworkHandle
+                    lastBoundNetworkHandle = handle
+                    if (prev != null && prev != handle) {
+                        needsChannelRebind.set(true)
+                        nioSelector?.wakeup()
+                    }
                 }
 
                 override fun onLost(network: Network) {
-                    needsChannelRebind.set(true)
-                    nioSelector?.wakeup()
+                    if (lastBoundNetworkHandle == network.networkHandle) {
+                        lastBoundNetworkHandle = null
+                        needsChannelRebind.set(true)
+                        nioSelector?.wakeup()
+                    }
                 }
             }
             cm.registerDefaultNetworkCallback(cb)
@@ -533,8 +544,8 @@ class LocalDnsTunnelLoop(
         pendingByTxId[txId] = entry
 
         val sentPrimary = sendToServer(entry, resolvedServers[primaryIdx])
-        // If Primary recently struggled or sending failed, immediately hedge in parallel with 0ms wait
-        if (!sentPrimary || (resolvedServers.size > 1 && consecutivePrimarySlow.get() >= 2)) {
+        // Only hedge immediately when Primary send failed or Primary failed repeatedly (>180ms / timeouts)
+        if (!sentPrimary || (resolvedServers.size > 1 && consecutivePrimarySlow.get() >= 4)) {
             hedgeEntryToOtherServers(entry)
         }
 
@@ -608,10 +619,11 @@ class LocalDnsTunnelLoop(
 
         if (entry.cacheKey != null) {
             val rcode = rawResp[3].toInt() and 0x0F
-            if (rcode == 0 || rcode == 3) {
+            val aCount = ((rawResp[6].toInt() and 0xFF) shl 8) or (rawResp[7].toInt() and 0xFF)
+            if (rcode == 0 && aCount > 0) {
                 val now = System.currentTimeMillis()
                 trimCacheIfNeeded(now)
-                val ttlMs = if (rcode == 3) 20_000L else extractMinTtlSeconds(rawResp) * 1000L
+                val ttlMs = extractMinTtlSeconds(rawResp) * 1000L
                 dnsCache[entry.cacheKey] = CacheEntry(rawResp.copyOf(), now + ttlMs)
             }
         }
@@ -717,14 +729,17 @@ class LocalDnsTunnelLoop(
                         continue
                     }
 
-                    // Adaptive fast-winner tracking: if secondary beat slow/dropped primary, promote it immediately
+                    // Keep Primary DNS pinned unless Primary failed 4+ times in a row (>180ms each)
                     val winnerIdx = entry.serverIndexBySockAddr[senderAddr]
                     if (winnerIdx != null) {
                         if (winnerIdx == entry.primaryServerIdx) {
                             consecutivePrimarySlow.set(0)
                         } else if (entry.hedged.get() && (rcode == 0 || rcode == 3)) {
-                            adaptiveBestServerIdx.set(winnerIdx)
-                            consecutivePrimarySlow.set(0)
+                            val slows = consecutivePrimarySlow.incrementAndGet()
+                            if (slows >= 4) {
+                                adaptiveBestServerIdx.set(winnerIdx)
+                                consecutivePrimarySlow.set(0)
+                            }
                         }
                     }
 
@@ -732,12 +747,12 @@ class LocalDnsTunnelLoop(
                 }
             }
 
-            // Check in-flight timers: 55ms -> hedge across secondary servers; 900ms -> TCP fallback
+            // Check in-flight timers: 180ms -> hedge to secondary servers; 900ms -> TCP fallback
             if (pendingByTxId.isNotEmpty()) {
                 val nowNs = System.nanoTime()
                 for (entry in pendingByTxId.values) {
                     val ageMs = (nowNs - entry.createdNs) / 1_000_000L
-                    if (ageMs >= 55L && resolvedServers.size > 1 && !entry.hedged.get()) {
+                    if (ageMs >= 180L && resolvedServers.size > 1 && !entry.hedged.get()) {
                         consecutivePrimarySlow.incrementAndGet()
                         hedgeEntryToOtherServers(entry)
                     }
@@ -977,7 +992,7 @@ class LocalDnsTunnelLoop(
             }
             pos += rdLen
         }
-        return (minTtl ?: 90L).coerceIn(45L, 300L)
+        return (minTtl ?: 30L).coerceIn(5L, 90L)
     }
 
     private fun trimCacheIfNeeded(now: Long) {

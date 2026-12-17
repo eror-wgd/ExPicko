@@ -241,10 +241,7 @@ class ExPickoVpnService : VpnService() {
                         .split(",")
                         .map { it.trim() }
                         .filter { it.isNotEmpty() }
-                    val wgDnsList = WireGuardManager.extractDnsServers(
-                        rawConf,
-                        if (wgDnsFromJson.isNotEmpty()) wgDnsFromJson else listOf("9.9.9.9")
-                    )
+                    val wgDnsList = WireGuardManager.extractDnsServers(rawConf, wgDnsFromJson)
                     startWireGuardWithFallback(opId, configId, name, rawConf, wgDnsList, settings, isSecret)
                 }
                 protocol == "DNS" -> {
@@ -425,9 +422,16 @@ class ExPickoVpnService : VpnService() {
         tunIp: String,
         socksPort: Int,
         hevLogLevel: String,
+        allowV4: Boolean,
         preferIpv6: Boolean
     ) {
-        val ipv6Line = if (preferIpv6) "\n              ipv6: 'fd00:10:10::1'" else ""
+        val addrLines = buildString {
+            if (allowV4) append("              ipv4: $tunIp")
+            if (preferIpv6) {
+                if (isNotEmpty()) append('\n')
+                append("              ipv6: 'fd00:10:10::1'")
+            }
+        }
         val effectiveLogLevel = if (hevLogLevel == "debug" || hevLogLevel == "info") hevLogLevel else "error"
         tproxyConf.writeText(
             """
@@ -435,13 +439,13 @@ class ExPickoVpnService : VpnService() {
               name: tun0
               mtu: $mtu
               multi-queue: false
-              ipv4: $tunIp$ipv6Line
+$addrLines
             socks5:
               port: $socksPort
               address: 127.0.0.1
               udp: 'udp'
             misc:
-              task-stack-size: 24576
+              task-stack-size: 49152
               tcp-buffer-size: 65536
               udp-recv-buffer-size: 524288
               udp-copy-buffer-nums: 10
@@ -457,7 +461,9 @@ class ExPickoVpnService : VpnService() {
         name: String,
         settings: JSONObject,
         tunMtuOverride: Int? = null,
-        dnsServers: List<String> = emptyList()
+        dnsServers: List<String> = emptyList(),
+        allowV4Override: Boolean? = null,
+        allowV6Override: Boolean? = null
     ) {
         val baseMtu = settings.optInt("vpnMtu", 1400).coerceIn(1280, 9000)
         val mtu = (tunMtuOverride?.let { minOf(baseMtu, it) } ?: baseMtu).coerceIn(1280, 9000)
@@ -466,32 +472,39 @@ class ExPickoVpnService : VpnService() {
         val hevLogLevel = settings.optString("hevTunLogLevel", "error")
         val ifaceRaw = settings.optString("vpnInterfaceAddress", "10.10.14.x")
         val tunIp = ifaceRaw.replace("x", "1").substringBefore("/").ifBlank { "10.10.14.1" }
-        val preferIpv6 = settings.optBoolean("preferIpv6", false)
+        val allowV4 = allowV4Override ?: true
+        val allowV6 = allowV6Override ?: settings.optBoolean("preferIpv6", false)
 
         val builder = Builder()
             .setSession(name)
             .setMtu(mtu)
-            .addAddress(tunIp, 24)
-            .addRoute("0.0.0.0", 0)
             .addDisallowedApplication(packageName)
+
+        if (allowV4) {
+            builder.addAddress(tunIp, 24)
+                .addRoute("0.0.0.0", 0)
+        }
+        if (allowV6) {
+            builder.addAddress("fd00:10:10::1", 64)
+                .addRoute("::", 0)
+        }
 
         val addedDns = LinkedHashSet<String>()
         for (rawDns in dnsServers) {
             val host = NetworkProbe.parseHostPort(rawDns, "", 53).first.trim()
-            if (host.isNotEmpty() && (preferIpv6 || !host.contains(':'))) {
+            if (host.isEmpty()) continue
+            val isV6 = host.contains(':')
+            if ((isV6 && allowV6) || (!isV6 && allowV4)) {
                 if (addedDns.add(host)) {
                     builder.addDnsServer(host)
                 }
             }
         }
         if (addedDns.isEmpty()) {
-            builder.addDnsServer(vpnDns)
+            val fallback = if (allowV6 && !allowV4) "2620:fe::fe" else vpnDns
+            builder.addDnsServer(fallback)
         }
 
-        if (preferIpv6) {
-            builder.addAddress("fd00:10:10::1", 64)
-            builder.addRoute("::", 0)
-        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             builder.setMetered(false)
         }
@@ -501,7 +514,7 @@ class ExPickoVpnService : VpnService() {
         tunPfd = pfd
 
         val tproxyConf = File(filesDir, "tproxy.conf")
-        buildTproxyConfig(tproxyConf, mtu, tunIp, socksPort, hevLogLevel, preferIpv6)
+        buildTproxyConfig(tproxyConf, mtu, tunIp, socksPort, hevLogLevel, allowV4, allowV6)
         HevTProxyBridge.start(tproxyConf.absolutePath, pfd.fd)
         useHevTunActive = true
     }
@@ -522,10 +535,14 @@ class ExPickoVpnService : VpnService() {
         settings: JSONObject,
         isSecret: Boolean
     ) {
-        val cleanDnsList = wgDnsList.map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("9.9.9.9") }
-        val primaryWgDns = cleanDnsList.first()
-        val exposedDnsLabel = if (isSecret) "Protected" else primaryWgDns
         val parsed = WireGuardManager.parseConf(rawConf)
+        val hasV4Addr = parsed.addresses.any { !it.contains(':') }
+        val hasV6Addr = parsed.addresses.any { it.contains(':') }
+        val cleanDnsList = wgDnsList.map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty {
+            if (hasV6Addr && !hasV4Addr) listOf("2620:fe::fe") else listOf("9.9.9.9")
+        }
+        val primaryWgDns = cleanDnsList.first()
+        val exposedDnsLabel: String? = if (isSecret) "Protected" else null
         val hasPeers = WireGuardManager.hasValidPeer(rawConf)
         val preferIpv6 = settings.optBoolean("preferIpv6", false)
 
@@ -570,7 +587,14 @@ class ExPickoVpnService : VpnService() {
                 wgGoActive = true
                 startedTunnel = tunnel
 
-                officialTunnelLive = probeActiveGoWireGuard(opId, backend, tunnel, cleanDnsList)
+                officialTunnelLive = probeActiveGoWireGuard(
+                    opId = opId,
+                    backend = backend,
+                    tunnel = tunnel,
+                    wgDnsList = cleanDnsList,
+                    allowV4 = hasV4Addr,
+                    allowV6 = hasV6Addr
+                )
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
@@ -607,7 +631,7 @@ class ExPickoVpnService : VpnService() {
             // Cloudflare WARP configs with custom Reserved obfuscation bytes use Xray's WireGuard outbound
             val wgSettings = JSONObject(settings.toString()).apply {
                 put("useHevTun", true)
-                put("vpnDns", NetworkProbe.parseHostPort(primaryWgDns, "9.9.9.9", 53).first)
+                put("vpnDns", NetworkProbe.parseHostPort(primaryWgDns, if (hasV6Addr && !hasV4Addr) "2620:fe::fe" else "9.9.9.9", 53).first)
             }
             val socksPort = wgSettings.optInt("socksPort", 10808)
             var tunnelEstablished = false
@@ -638,7 +662,9 @@ class ExPickoVpnService : VpnService() {
                     name = name,
                     settings = wgSettings,
                     tunMtuOverride = wgMtu,
-                    dnsServers = cleanDnsList
+                    dnsServers = cleanDnsList,
+                    allowV4Override = hasV4Addr,
+                    allowV6Override = hasV6Addr
                 )
                 if (operationSeq.get() != opId) return
                 startForegroundCompat(
@@ -662,7 +688,9 @@ class ExPickoVpnService : VpnService() {
             if (operationSeq.get() != opId) return
         }
 
-        val fallbackServers = cleanDnsList.map { NetworkProbe.parseHostPort(it, "9.9.9.9", 53) }
+        val fallbackServers = cleanDnsList.map {
+            NetworkProbe.parseHostPort(it, if (hasV6Addr && !hasV4Addr) "2620:fe::fe" else "9.9.9.9", 53)
+        }
         startDnsOrDohTunnel(
             configId = configId,
             name = name,
@@ -678,25 +706,34 @@ class ExPickoVpnService : VpnService() {
         opId: Long,
         backend: GoBackend,
         tunnel: Tunnel,
-        wgDnsList: List<String>
+        wgDnsList: List<String>,
+        allowV4: Boolean,
+        allowV6: Boolean
     ): Boolean {
         val probeTargets = LinkedHashSet<String>()
         for (raw in wgDnsList) {
             val host = NetworkProbe.parseHostPort(raw, "", 53).first.trim()
-            if (host.isNotEmpty() && !host.contains(':')) {
+            if (host.isEmpty()) continue
+            val isV6 = host.contains(':')
+            if ((allowV4 && !isV6) || (allowV6 && isV6)) {
                 probeTargets.add(host)
             }
         }
-        probeTargets.add("1.1.1.1")
-        probeTargets.add("8.8.8.8")
+        if (allowV4) {
+            probeTargets.add("1.1.1.1")
+            probeTargets.add("8.8.8.8")
+        }
+        if (allowV6) {
+            probeTargets.add("2606:4700:4700::1111")
+        }
 
-        delay(150)
+        delay(300)
         for (attempt in 0 until 2) {
             if (operationSeq.get() != opId) return false
             var udpOk = false
             for (targetIp in probeTargets) {
                 if (operationSeq.get() != opId) return false
-                if (probeDirectUdpDns(targetIp, 700)) {
+                if (probeDirectUdpDns(targetIp, 950)) {
                     udpOk = true
                     break
                 }
@@ -710,7 +747,8 @@ class ExPickoVpnService : VpnService() {
                 return true
             }
             if (operationSeq.get() != opId) return false
-            val httpOk = probeDirectHttpHead("1.1.1.1", 1000)
+            val httpHost = if (allowV4) "1.1.1.1" else "2606:4700:4700::1111"
+            val httpOk = probeDirectHttpHead(httpHost, 1000)
             val statsAfterHttp = try {
                 backend.getStatistics(tunnel)
             } catch (_: Throwable) {
@@ -719,7 +757,7 @@ class ExPickoVpnService : VpnService() {
             if (httpOk && (statsAfterHttp?.totalRx() ?: 0L) > 0L) {
                 return true
             }
-            if (attempt == 0) delay(120)
+            if (attempt == 0) delay(220)
         }
         return false
     }
@@ -751,7 +789,8 @@ class ExPickoVpnService : VpnService() {
                 s.connect(InetSocketAddress(ip, 80), timeoutMs)
                 val out = s.getOutputStream()
                 val inp = s.getInputStream()
-                out.write("HEAD / HTTP/1.1\r\nHost: $ip\r\nConnection: close\r\n\r\n".toByteArray())
+                val hostHeader = if (ip.contains(':')) "[$ip]" else ip
+                out.write("HEAD / HTTP/1.1\r\nHost: $hostHeader\r\nConnection: close\r\n\r\n".toByteArray())
                 out.flush()
                 val buf = ByteArray(12)
                 val n = inp.read(buf)
@@ -768,7 +807,7 @@ class ExPickoVpnService : VpnService() {
 
     private fun startGoWgStatsLoop(
         configId: String,
-        activeDnsLabel: String,
+        activeDnsLabel: String?,
         backend: GoBackend,
         tunnel: Tunnel
     ) {
@@ -978,14 +1017,19 @@ class ExPickoVpnService : VpnService() {
             activeServers = ranked
         }
 
-        val hasIpv6Dns = activeServers.any { it.first.contains(':') }
+        val hasIpv4Dns = if (mode == "DOH") true else activeServers.any { !it.first.contains(':') }
+        val hasIpv6Dns = if (mode == "DOH") false else activeServers.any { it.first.contains(':') }
         val builder = Builder()
             .setSession(name)
-            .setMtu(2048)
-            .addAddress("10.10.14.1", 32)
-            .addRoute("10.10.14.2", 32)
-            .addDnsServer("10.10.14.2")
+            .setMtu(1500)
             .addDisallowedApplication(packageName)
+
+        if (hasIpv4Dns) {
+            builder
+                .addAddress("10.10.14.1", 32)
+                .addRoute("10.10.14.2", 32)
+                .addDnsServer("10.10.14.2")
+        }
 
         if (hasIpv6Dns) {
             builder
@@ -1014,20 +1058,15 @@ class ExPickoVpnService : VpnService() {
         // Start reading & answering TUN DNS packets IMMEDIATELY (0ms gap after establish)
         loop.start()
 
-        val activeDnsLabel = if (isSecret) {
-            "Protected"
-        } else if (mode == "DOH") {
-            dohUrl ?: "DoH"
-        } else {
-            activeServers.firstOrNull()?.let { "${it.first}:${it.second}" } ?: "9.9.9.9"
-        }
+        val activeDnsLabel: String? = if (isSecret) "Protected" else null
 
         startForegroundCompat(
             "ExPickoVPN · $name",
             when {
                 isSecret -> "Connected · Protected"
-                wgFallback -> "Connected via DNS · $activeDnsLabel"
-                else -> "Connected · $activeDnsLabel"
+                wgFallback -> "Connected · DNS Fallback"
+                mode == "DOH" -> "Connected · DoH Tunnel"
+                else -> "Connected · DNS Tunnel"
             }
         )
         VpnStateHolder.update(

@@ -156,20 +156,6 @@ export function HomeScreen({
     return v2raySettings.useHevTun ? 'Xray-core + Hev TUN' : 'Xray-core';
   })();
 
-  const activeDnsDisplay = (() => {
-    if (isSecret) return t.protectedConfig;
-    if (connection.activeDnsUsed) return connection.activeDnsUsed;
-    if (!selectedConfig || selectedConfig.category === 'v2ray' || selectedConfig.category === 'json') {
-      return null;
-    }
-    if (selectedConfig.protocol === 'DoH') return selectedConfig.dohUrl || selectedConfig.host;
-    if (selectedConfig.protocol === 'DNS') return selectedConfig.dns?.primary || selectedConfig.host;
-    if (selectedConfig.protocol === 'WireGuard') {
-      return (selectedConfig.wireguard?.dns || '9.9.9.9').split(',')[0].trim();
-    }
-    return null;
-  })();
-
   // ExpressVPN 12.72.1 concentric arch palette
   const archGradient = isConnected
     ? 'radial-gradient(circle at 50% 88%, #BCE8D5 0%, #72CEA8 28%, #1C9B6B 58%, #007A4F 95%)'
@@ -289,17 +275,15 @@ export function HomeScreen({
         <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xs mx-auto truncate">
           {isConnected
             ? connection.wgFallbackToDns
-              ? !isSecret && connection.activeDnsUsed
-                ? `${t.dnsFallbackBanner} (${connection.activeDnsUsed})`
-                : t.dnsFallbackBanner
+              ? t.dnsFallbackBanner
               : isSecret
                 ? `${activeCoreLabel} · ${t.protectedConfig}`
-                : activeDnsDisplay
-                  ? `${activeCoreLabel} · ${activeDnsDisplay}`
-                  : `${activeCoreLabel} · ${selectedConfig?.protocol || ''}`
-            : selectedConfig
-              ? t.tapToConnect
-              : t.selectConfigFirst}
+                : `${activeCoreLabel} · ${selectedConfig?.protocol || ''}`
+            : isConnecting
+              ? `${activeCoreLabel} · ${t.connecting}`
+              : selectedConfig
+                ? t.tapToConnect
+                : t.selectConfigFirst}
         </p>
       </div>
 
@@ -395,6 +379,11 @@ export function HomeScreen({
                   <span className="font-semibold text-amber-600 dark:text-amber-400">
                     🔒 {t.protectedConfig}
                   </span>
+                ) : (isConnected || isConnecting) &&
+                  (selectedConfig.protocol === 'DNS' ||
+                    selectedConfig.protocol === 'DoH' ||
+                    selectedConfig.protocol === 'WireGuard') ? (
+                  <span className="font-mono-num">{selectedConfig.protocol}</span>
                 ) : (
                   <span className="font-mono-num">
                     {selectedConfig.protocol} · {selectedConfig.host}
