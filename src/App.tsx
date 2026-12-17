@@ -9,6 +9,7 @@ import {SettingsScreen} from './components/SettingsScreen.tsx';
 import {SubscriptionsScreen} from './components/SubscriptionsScreen.tsx';
 import {
   DEFAULT_V2RAY_SETTINGS,
+  type AppIconId,
   type AppLanguage,
   type ConnectionState,
   type ExpressTheme,
@@ -22,8 +23,10 @@ import {
   isNativeAndroid,
   nativeConsumeColdLaunch,
   nativeFetchSubscription,
+  nativeGetAppIcon,
   nativeGetVpnState,
   nativePing,
+  nativeSetAppIcon,
   nativeStartVpn,
   nativeStopVpn,
   type NativeVpnEvent,
@@ -34,7 +37,7 @@ import {
   extractJsonConfigMetadata,
   parseSubscriptionPayload,
 } from './utils/parsers.ts';
-import {EXPRESS_THEMES} from './utils/themes.ts';
+import {EXPRESS_THEMES, getAppIconOption} from './utils/themes.ts';
 
 type ActiveTab = 'home' | 'servers' | 'subs' | 'settings';
 
@@ -159,6 +162,11 @@ function AppContent() {
   const [themeId, setThemeId] = useState<ExpressTheme>(() =>
     readStorage('expicko_theme', 'classic')
   );
+  const [appIconId, setAppIconId] = useState<AppIconId>(() => {
+    const nativeIcon = nativeGetAppIcon();
+    const stored = readStorage<AppIconId>('expicko_app_icon', 'original');
+    return (nativeIcon as AppIconId | null) || stored || 'original';
+  });
   const [darkMode, setDarkMode] = useState<boolean>(() => readStorage('expicko_dark', false));
   const [lang, setLang] = useState<AppLanguage>(() => readStorage('expicko_lang', 'en'));
   const [v2raySettings, setV2raySettings] = useState<V2raySettings>(() => ({
@@ -237,6 +245,14 @@ function AppContent() {
     localStorage.setItem('expicko_theme', JSON.stringify(themeId));
   }, [themeId]);
   useEffect(() => {
+    localStorage.setItem('expicko_app_icon', JSON.stringify(appIconId));
+    const iconMeta = getAppIconOption(appIconId);
+    const favicon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    if (favicon) favicon.href = iconMeta.src;
+    const appleIcon = document.querySelector<HTMLLinkElement>('link[rel="apple-touch-icon"]');
+    if (appleIcon) appleIcon.href = iconMeta.src;
+  }, [appIconId]);
+  useEffect(() => {
     localStorage.setItem('expicko_dark', JSON.stringify(darkMode));
   }, [darkMode]);
   useEffect(() => {
@@ -281,6 +297,17 @@ function AppContent() {
     setToast({msg, isError});
     toastTimerRef.current = window.setTimeout(() => setToast(null), isError ? 5200 : 3200);
   }, []);
+
+  const handleChangeAppIcon = useCallback(
+    (nextIcon: AppIconId) => {
+      setAppIconId(nextIcon);
+      if (isNativeAndroid()) {
+        nativeSetAppIcon(nextIcon);
+      }
+      showToast(t.appIconUpdatedToast);
+    },
+    [showToast, t.appIconUpdatedToast]
+  );
 
   const handleAddConfigs = useCallback((incoming: VpnConfig[]) => {
     setConfigs((prev) => [...prev, ...incoming]);
@@ -882,7 +909,7 @@ function AppContent() {
         }`}
       >
         <div className="flex items-center gap-2.5 shrink-0">
-          <BrandMark size={32} />
+          <BrandMark size={32} iconId={appIconId} />
           <span
             className={`font-display font-bold text-base tracking-tight whitespace-nowrap shrink-0 ${
               activeTab === 'home' ? 'drop-shadow-xs lg:drop-shadow-none' : ''
@@ -1086,9 +1113,11 @@ function AppContent() {
               lang={lang}
               theme={theme}
               themeId={themeId}
+              appIconId={appIconId}
               darkMode={darkMode}
               v2raySettings={v2raySettings}
               onChangeTheme={setThemeId}
+              onChangeAppIcon={handleChangeAppIcon}
               onToggleDarkMode={() => setDarkMode(!darkMode)}
               onChangeLanguage={setLang}
               onUpdateV2ray={setV2raySettings}
@@ -1232,7 +1261,7 @@ function AppContent() {
               />
             </svg>
             <div className="w-22 h-22 rounded-3xl bg-white/20 border border-white/25 shadow-2xl flex items-center justify-center">
-              <BrandMark size={64} />
+              <BrandMark size={64} iconId={appIconId} />
             </div>
           </div>
           <h1 className="mt-6 font-display font-extrabold text-2xl tracking-tight text-white">

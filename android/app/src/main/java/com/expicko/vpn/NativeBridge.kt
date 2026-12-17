@@ -25,6 +25,24 @@ class NativeBridge(private val activity: MainActivity) {
     }
 
     @JavascriptInterface
+    fun getAppIcon(): String {
+        return try {
+            activity.getActiveAppIconId()
+        } catch (_: Throwable) {
+            "original"
+        }
+    }
+
+    @JavascriptInterface
+    fun setAppIcon(iconId: String): Boolean {
+        return try {
+            activity.requestChangeAppIcon(iconId)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    @JavascriptInterface
     fun startVpn(payloadJson: String) {
         try {
             activity.requestStartVpn(payloadJson)

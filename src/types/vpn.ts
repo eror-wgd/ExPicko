@@ -16,6 +16,8 @@ export type ExpressTheme =
   | 'amber_gold'
   | 'monochrome';
 
+export type AppIconId = 'original' | ExpressTheme;
+
 export type AppLanguage = 'en' | 'fa' | 'de' | 'fr' | 'es' | 'tr' | 'ru';
 
 export interface WireGuardPeer {

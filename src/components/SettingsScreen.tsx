@@ -1,11 +1,12 @@
-import {Moon, RotateCcw, Sun} from 'lucide-react';
+import {Check, Moon, RotateCcw, Sun} from 'lucide-react';
 import {useState} from 'react';
 import {createPortal} from 'react-dom';
-import type {AppLanguage, ExpressTheme, V2raySettings} from '../types/vpn.ts';
+import type {AppIconId, AppLanguage, ExpressTheme, V2raySettings} from '../types/vpn.ts';
 import {DEFAULT_V2RAY_SETTINGS} from '../types/vpn.ts';
 import {SUPPORTED_LANGUAGES} from '../utils/i18n.ts';
 import type {TranslationDict} from '../utils/i18n.ts';
-import {EXPRESS_THEMES} from '../utils/themes.ts';
+import {isNativeAndroid} from '../utils/nativeBridge.ts';
+import {APP_ICONS, EXPRESS_THEMES} from '../utils/themes.ts';
 import type {ThemePalette} from '../utils/themes.ts';
 
 interface SettingsScreenProps {
@@ -13,9 +14,11 @@ interface SettingsScreenProps {
   lang: AppLanguage;
   theme: ThemePalette;
   themeId: ExpressTheme;
+  appIconId: AppIconId;
   darkMode: boolean;
   v2raySettings: V2raySettings;
   onChangeTheme: (id: ExpressTheme) => void;
+  onChangeAppIcon: (id: AppIconId) => void;
   onToggleDarkMode: () => void;
   onChangeLanguage: (lang: AppLanguage) => void;
   onUpdateV2ray: (next: V2raySettings) => void;
@@ -37,9 +40,11 @@ export function SettingsScreen({
   lang,
   theme,
   themeId,
+  appIconId,
   darkMode,
   v2raySettings,
   onChangeTheme,
+  onChangeAppIcon,
   onToggleDarkMode,
   onChangeLanguage,
   onUpdateV2ray,
@@ -139,6 +144,60 @@ export function SettingsScreen({
               );
             })}
           </div>
+        </div>
+
+        {/* App Icon Selector (Original + Theme Color Variants) */}
+        <div className="p-4 space-y-3 border-b border-black/6 dark:border-white/8">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              {t.appIconLabel} ({APP_ICONS.length})
+            </div>
+          </div>
+          <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
+            {APP_ICONS.map((item) => {
+              const active = item.id === appIconId;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => onChangeAppIcon(item.id)}
+                  className="relative p-2 rounded-2xl border flex flex-col items-center gap-1.5 text-center transition-all duration-150 active:scale-[0.96] cursor-pointer"
+                  style={{
+                    borderColor: active ? item.accent : 'var(--app-border)',
+                    backgroundColor: active
+                      ? darkMode
+                        ? 'rgba(255,255,255,0.06)'
+                        : 'rgba(0,0,0,0.04)'
+                      : 'transparent',
+                  }}
+                >
+                  {active && (
+                    <span
+                      className="absolute top-1.5 end-1.5 w-4 h-4 rounded-full flex items-center justify-center text-white shadow-xs"
+                      style={{backgroundColor: item.accent}}
+                    >
+                      <Check className="w-2.5 h-2.5" strokeWidth={3} />
+                    </span>
+                  )}
+                  <img
+                    src={item.src}
+                    alt={lang === 'fa' ? item.nameFa : item.nameEn}
+                    className="w-11 h-11 rounded-xl object-cover shadow-sm"
+                    loading="lazy"
+                    draggable={false}
+                  />
+                  <span className="text-[10.5px] font-semibold leading-tight text-slate-800 dark:text-slate-100 line-clamp-2">
+                    {lang === 'fa' ? item.nameFa : item.nameEn}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          {isNativeAndroid() && (
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+              {t.appIconNativeHint}
+            </p>
+          )}
         </div>
 
         {/* Dark / Light Mode */}

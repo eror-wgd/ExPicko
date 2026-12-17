@@ -138,6 +138,9 @@ const EN = {
   settingsTitle: 'Options',
   appearanceSection: 'Appearance & Language',
   themeLabel: 'Express Theme',
+  appIconLabel: 'App Icon',
+  appIconNativeHint: 'On Android, the home screen icon refreshes automatically as soon as you leave the app.',
+  appIconUpdatedToast: 'App icon updated',
   darkModeLabel: 'Dark Mode',
   languageLabel: 'Language',
   v2raySettingsSection: 'V2ray & JSON Core Settings',
@@ -319,6 +322,9 @@ const FA: typeof EN = {
   settingsTitle: 'تنظیمات',
   appearanceSection: 'ظاهر، تم اکسپرس و زبان',
   themeLabel: 'تم اکسپرس وی‌پی‌ان',
+  appIconLabel: 'آیکون برنامه',
+  appIconNativeHint: 'در اندروید، آیکون صفحه اصلی بلافاصله پس از خروج یا بازگشت به خانه تغییر می‌کند.',
+  appIconUpdatedToast: 'آیکون برنامه تغییر کرد',
   darkModeLabel: 'حالت شب (Dark Mode)',
   languageLabel: 'زبان برنامه',
   v2raySettingsSection: 'تنظیمات هسته V2ray و JSON',
@@ -395,6 +401,7 @@ const EXTRA_LANGS: Partial<Record<AppLanguage, Partial<typeof EN>>> = {
     darkModeLabel: 'Dunkelmodus',
     languageLabel: 'Sprache',
     themeLabel: 'Express-Design',
+    appIconLabel: 'App-Symbol',
   },
   fr: {
     navHome: 'VPN',
@@ -411,6 +418,7 @@ const EXTRA_LANGS: Partial<Record<AppLanguage, Partial<typeof EN>>> = {
     darkModeLabel: 'Mode sombre',
     languageLabel: 'Langue',
     themeLabel: 'Thème Express',
+    appIconLabel: "Icône de l'app",
   },
   es: {
     navHome: 'VPN',
@@ -427,6 +435,7 @@ const EXTRA_LANGS: Partial<Record<AppLanguage, Partial<typeof EN>>> = {
     darkModeLabel: 'Modo oscuro',
     languageLabel: 'Idioma',
     themeLabel: 'Tema Express',
+    appIconLabel: 'Ícono de la app',
   },
   tr: {
     navHome: 'VPN',
@@ -443,6 +452,7 @@ const EXTRA_LANGS: Partial<Record<AppLanguage, Partial<typeof EN>>> = {
     darkModeLabel: 'Karanlık Mod',
     languageLabel: 'Dil',
     themeLabel: 'Express Teması',
+    appIconLabel: 'Uygulama Simgesi',
   },
   ru: {
     navHome: 'VPN',
@@ -459,6 +469,7 @@ const EXTRA_LANGS: Partial<Record<AppLanguage, Partial<typeof EN>>> = {
     darkModeLabel: 'Тёмная тема',
     languageLabel: 'Язык',
     themeLabel: 'Тема Express',
+    appIconLabel: 'Значок приложения',
   },
 };
 

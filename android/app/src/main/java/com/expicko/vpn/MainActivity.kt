@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -51,6 +52,28 @@ class MainActivity : AppCompatActivity() {
     private var safeBottomDp = 0f
     @Volatile
     private var isUiForeground = false
+    @Volatile
+    private var pendingAppIconId: String? = null
+
+    companion object {
+        private const val ICON_PREFS_NAME = "expicko_ui_prefs"
+        private const val ICON_PREFS_KEY = "selected_app_icon"
+        private val ICON_ALIASES = linkedMapOf(
+            "original" to "com.expicko.vpn.LauncherOriginal",
+            "classic" to "com.expicko.vpn.LauncherClassic",
+            "obsidian_violet" to "com.expicko.vpn.LauncherObsidianViolet",
+            "electric_indigo" to "com.expicko.vpn.LauncherElectricIndigo",
+            "deep_ocean" to "com.expicko.vpn.LauncherDeepOcean",
+            "arctic" to "com.expicko.vpn.LauncherArctic",
+            "royal_amethyst" to "com.expicko.vpn.LauncherRoyalAmethyst",
+            "forest" to "com.expicko.vpn.LauncherForest",
+            "emerald_bright" to "com.expicko.vpn.LauncherEmeraldBright",
+            "sunset" to "com.expicko.vpn.LauncherSunset",
+            "rose_quartz" to "com.expicko.vpn.LauncherRoseQuartz",
+            "amber_gold" to "com.expicko.vpn.LauncherAmberGold",
+            "monochrome" to "com.expicko.vpn.LauncherMonochrome"
+        )
+    }
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -345,6 +368,7 @@ class MainActivity : AppCompatActivity() {
             webView.pauseTimers()
         } catch (_: Throwable) {
         }
+        applyPendingAppIconChange()
         super.onStop()
     }
 
@@ -376,6 +400,70 @@ class MainActivity : AppCompatActivity() {
                 startActivity(intent)
             } catch (_: Throwable) {
             }
+        }
+    }
+
+    fun getActiveAppIconId(): String {
+        val saved = getSharedPreferences(ICON_PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(ICON_PREFS_KEY, null)
+        if (saved != null && ICON_ALIASES.containsKey(saved)) return saved
+        val pm = packageManager
+        for ((id, cls) in ICON_ALIASES) {
+            val state = pm.getComponentEnabledSetting(ComponentName(packageName, cls))
+            if (state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED) {
+                return id
+            }
+        }
+        return "original"
+    }
+
+    fun requestChangeAppIcon(iconId: String): Boolean {
+        if (!ICON_ALIASES.containsKey(iconId)) return false
+        getSharedPreferences(ICON_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(ICON_PREFS_KEY, iconId)
+            .apply()
+        pendingAppIconId = iconId
+        return true
+    }
+
+    private fun applyPendingAppIconChange() {
+        val targetId = pendingAppIconId ?: return
+        val targetCls = ICON_ALIASES[targetId] ?: return
+        pendingAppIconId = null
+
+        try {
+            val pm = packageManager
+            val targetComp = ComponentName(packageName, targetCls)
+            val targetState = pm.getComponentEnabledSetting(targetComp)
+            val isTargetAlreadyActive =
+                targetState == PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
+                    (targetId == "original" && targetState == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)
+
+            if (!isTargetAlreadyActive) {
+                pm.setComponentEnabledSetting(
+                    targetComp,
+                    PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                    PackageManager.DONT_KILL_APP
+                )
+            }
+
+            for ((id, cls) in ICON_ALIASES) {
+                if (id == targetId) continue
+                val comp = ComponentName(packageName, cls)
+                val st = pm.getComponentEnabledSetting(comp)
+                val needsDisable =
+                    st == PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
+                        (id == "original" && st == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)
+                if (needsDisable) {
+                    pm.setComponentEnabledSetting(
+                        comp,
+                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                        PackageManager.DONT_KILL_APP
+                    )
+                }
+            }
+        } catch (_: Throwable) {
         }
     }
 

@@ -1,4 +1,4 @@
-import type {ExpressTheme} from '../types/vpn.ts';
+import type {AppIconId, ExpressTheme} from '../types/vpn.ts';
 
 export interface ThemePalette {
   id: ExpressTheme;
@@ -326,3 +326,32 @@ export const EXPRESS_THEMES: Record<ExpressTheme, ThemePalette> = {
     previewSwatches: ['#F1F5F9', '#1E293B', '#09090B'],
   },
 };
+
+export interface AppIconOption {
+  id: AppIconId;
+  nameEn: string;
+  nameFa: string;
+  accent: string;
+  src: string;
+}
+
+export const APP_ICONS: AppIconOption[] = [
+  {
+    id: 'original',
+    nameEn: 'Original Fire',
+    nameFa: 'اصلی (آتشین)',
+    accent: '#FF6A00',
+    src: '/icons/icon_original.png',
+  },
+  ...(Object.values(EXPRESS_THEMES) as ThemePalette[]).map((t) => ({
+    id: t.id as AppIconId,
+    nameEn: t.nameEn,
+    nameFa: t.nameFa,
+    accent: t.accent,
+    src: `/icons/icon_${t.id}.png`,
+  })),
+];
+
+export function getAppIconOption(id?: string | null): AppIconOption {
+  return APP_ICONS.find((item) => item.id === id) || APP_ICONS[0];
+}

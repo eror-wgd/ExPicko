@@ -18,6 +18,8 @@ interface ExPickoNativeBridge {
   isNativeAndroid(): boolean;
   consumeColdLaunch?(): boolean;
   openExternalUrl?(url: string): void;
+  getAppIcon?(): string;
+  setAppIcon?(iconId: string): boolean;
   startVpn(payloadJson: string): void;
   stopVpn(): void;
   getVpnState(): string;
@@ -102,6 +104,28 @@ export function nativeOpenExternalUrl(url: string): boolean {
     if (isNativeAndroid() && typeof window.ExPickoNative?.openExternalUrl === 'function') {
       window.ExPickoNative.openExternalUrl(url);
       return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function nativeGetAppIcon(): string | null {
+  try {
+    if (isNativeAndroid() && typeof window.ExPickoNative?.getAppIcon === 'function') {
+      return window.ExPickoNative.getAppIcon() || 'original';
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function nativeSetAppIcon(iconId: string): boolean {
+  try {
+    if (isNativeAndroid() && typeof window.ExPickoNative?.setAppIcon === 'function') {
+      return Boolean(window.ExPickoNative.setAppIcon(iconId));
     }
     return false;
   } catch {
