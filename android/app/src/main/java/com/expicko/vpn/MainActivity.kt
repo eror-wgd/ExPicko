@@ -3,11 +3,13 @@ package com.expicko.vpn
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
@@ -54,6 +56,9 @@ class MainActivity : AppCompatActivity() {
     private var isUiForeground = false
     @Volatile
     private var pendingAppIconId: String? = null
+    @Volatile
+    private var cachedVpnStateJson: String = "{}"
+    private var vpnStateReceiver: BroadcastReceiver? = null
 
     companion object {
         private const val ICON_PREFS_NAME = "expicko_ui_prefs"
@@ -301,9 +306,34 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        cachedVpnStateJson = VpnStateHolder.readFallbackSnapshotJson(this)
+        val stateReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != ExPickoVpnService.ACTION_VPN_STATE) return
+                val raw = intent.getStringExtra(ExPickoVpnService.EXTRA_SNAPSHOT) ?: return
+                cachedVpnStateJson = raw
+                if (isUiForeground) {
+                    val escaped = JSONObject.quote(raw)
+                    safeEvalJs("window.__expickoNativeEvent && window.__expickoNativeEvent($escaped);")
+                }
+            }
+        }
+        vpnStateReceiver = stateReceiver
+        try {
+            ContextCompat.registerReceiver(
+                this,
+                stateReceiver,
+                IntentFilter(ExPickoVpnService.ACTION_VPN_STATE),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        } catch (_: Throwable) {
+        }
+
         VpnStateHolder.listener = { snapshot ->
+            val raw = snapshot.toJson()
+            cachedVpnStateJson = raw
             if (isUiForeground) {
-                val escaped = JSONObject.quote(snapshot.toJson())
+                val escaped = JSONObject.quote(raw)
                 safeEvalJs("window.__expickoNativeEvent && window.__expickoNativeEvent($escaped);")
             }
         }
@@ -347,6 +377,25 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun sendUiSyncBroadcast(visible: Boolean, requestState: Boolean) {
+        try {
+            val intent = Intent(ExPickoVpnService.ACTION_UI_SYNC)
+                .setPackage(packageName)
+                .putExtra(ExPickoVpnService.EXTRA_UI_VISIBLE, visible)
+                .putExtra(ExPickoVpnService.EXTRA_REQUEST_STATE, requestState)
+            sendBroadcast(intent)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun getCurrentVpnStateJson(): String {
+        val raw = cachedVpnStateJson
+        if (raw.isBlank() || raw == "{}") {
+            return VpnStateHolder.readFallbackSnapshotJson(this)
+        }
+        return raw
+    }
+
     override fun onStart() {
         super.onStart()
         isUiForeground = true
@@ -356,13 +405,15 @@ class MainActivity : AppCompatActivity() {
             webView.resumeTimers()
         } catch (_: Throwable) {
         }
-        val escaped = JSONObject.quote(VpnStateHolder.snapshot.toJson())
+        sendUiSyncBroadcast(visible = true, requestState = true)
+        val escaped = JSONObject.quote(getCurrentVpnStateJson())
         safeEvalJs("window.__expickoNativeEvent && window.__expickoNativeEvent($escaped);")
     }
 
     override fun onStop() {
         isUiForeground = false
         VpnStateHolder.uiVisible = false
+        sendUiSyncBroadcast(visible = false, requestState = false)
         try {
             webView.onPause()
             webView.pauseTimers()
@@ -375,6 +426,11 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         isUiForeground = false
         VpnStateHolder.uiVisible = false
+        sendUiSyncBroadcast(visible = false, requestState = false)
+        vpnStateReceiver?.let {
+            try { unregisterReceiver(it) } catch (_: Throwable) {}
+            vpnStateReceiver = null
+        }
         if (!isChangingConfigurations) {
             AppLaunchState.markColdLaunch()
         }
@@ -554,6 +610,7 @@ class MainActivity : AppCompatActivity() {
             val intent = Intent(this, ExPickoVpnService::class.java).apply {
                 action = ExPickoVpnService.ACTION_START
                 putExtra(ExPickoVpnService.EXTRA_PAYLOAD, payloadJson)
+                putExtra(ExPickoVpnService.EXTRA_UI_VISIBLE, isUiForeground)
             }
             ContextCompat.startForegroundService(this, intent)
         } catch (t: Throwable) {
@@ -576,6 +633,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 startService(intent)
             } catch (_: Throwable) {
+                val disc = VpnSnapshot(status = "disconnected", configId = null).toJson()
+                cachedVpnStateJson = disc
                 VpnStateHolder.update(VpnSnapshot(status = "disconnected", configId = null))
             }
         }

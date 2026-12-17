@@ -366,6 +366,13 @@ function sanitizeCustomXrayJson(
 }
 
 export function buildXrayConfigJson(cfg: VpnConfig, settings: V2raySettings): string {
+  const needsSniffing =
+    Boolean(settings.sniffingEnabled) &&
+    (cfg.protocol === 'Json' ||
+      settings.routingMode === 'Bypass Iran' ||
+      settings.routingMode === 'Bypass China' ||
+      Boolean(settings.enableFakeDns));
+
   const inbounds: Array<Record<string, unknown>> = [
     {
       tag: 'socks',
@@ -374,7 +381,7 @@ export function buildXrayConfigJson(cfg: VpnConfig, settings: V2raySettings): st
       protocol: 'socks',
       settings: {auth: 'noauth', udp: true, userLevel: 8},
       sniffing: {
-        enabled: settings.sniffingEnabled,
+        enabled: needsSniffing,
         destOverride: ['http', 'tls', ...(settings.enableFakeDns ? ['fakedns'] : [])],
         routeOnly: true,
       },

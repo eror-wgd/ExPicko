@@ -4,12 +4,16 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.wireguard.android.backend.GoBackend
 import com.wireguard.android.backend.Tunnel
 import com.wireguard.config.Config
@@ -43,6 +47,11 @@ class ExPickoVpnService : VpnService() {
         const val ACTION_START = "com.expicko.vpn.START"
         const val ACTION_STOP = "com.expicko.vpn.STOP"
         const val EXTRA_PAYLOAD = "payload"
+        const val ACTION_VPN_STATE = "com.expicko.vpn.VPN_STATE"
+        const val EXTRA_SNAPSHOT = "snapshot"
+        const val ACTION_UI_SYNC = "com.expicko.vpn.UI_SYNC"
+        const val EXTRA_UI_VISIBLE = "uiVisible"
+        const val EXTRA_REQUEST_STATE = "requestState"
         private const val CHANNEL_ID = "expicko_vpn_channel"
         private const val NOTIFICATION_ID = 1001
     }
@@ -66,10 +75,38 @@ class ExPickoVpnService : VpnService() {
     private var intentionalStop = false
 
     private var currentConfigId: String? = null
+    private var uiSyncReceiver: BroadcastReceiver? = null
 
     override fun onCreate() {
         super.onCreate()
+        VpnStateHolder.appContext = applicationContext
         createNotificationChannel()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != ACTION_UI_SYNC) return
+                val visible = intent.getBooleanExtra(EXTRA_UI_VISIBLE, false)
+                VpnStateHolder.uiVisible = visible
+                if (intent.getBooleanExtra(EXTRA_REQUEST_STATE, false)) {
+                    try {
+                        val reply = Intent(ACTION_VPN_STATE)
+                            .setPackage(packageName)
+                            .putExtra(EXTRA_SNAPSHOT, VpnStateHolder.snapshot.toJson())
+                        sendBroadcast(reply)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
+        uiSyncReceiver = receiver
+        try {
+            ContextCompat.registerReceiver(
+                this,
+                receiver,
+                IntentFilter(ACTION_UI_SYNC),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -93,6 +130,9 @@ class ExPickoVpnService : VpnService() {
             }
             ACTION_START -> {
                 val payloadRaw = intent.getStringExtra(EXTRA_PAYLOAD) ?: return START_NOT_STICKY
+                if (intent.hasExtra(EXTRA_UI_VISIBLE)) {
+                    VpnStateHolder.uiVisible = intent.getBooleanExtra(EXTRA_UI_VISIBLE, false)
+                }
                 val opId = operationSeq.incrementAndGet()
                 startForegroundCompat("ExPickoVPN", "Connecting...")
                 activeJob?.cancel()
@@ -135,7 +175,11 @@ class ExPickoVpnService : VpnService() {
     override fun onDestroy() {
         operationSeq.incrementAndGet()
         activeJob?.cancel()
-        stopAllEngines(emitDisconnected = false)
+        uiSyncReceiver?.let {
+            try { unregisterReceiver(it) } catch (_: Throwable) {}
+            uiSyncReceiver = null
+        }
+        stopAllEngines(emitDisconnected = true)
         super.onDestroy()
     }
 
@@ -397,12 +441,13 @@ class ExPickoVpnService : VpnService() {
               address: 127.0.0.1
               udp: 'udp'
             misc:
-              task-stack-size: 81920
+              task-stack-size: 24576
               tcp-buffer-size: 65536
-              udp-recv-buffer-size: 131072
-              udp-copy-buffer-nums: 8
+              udp-recv-buffer-size: 524288
+              udp-copy-buffer-nums: 10
               connect-timeout: 5000
-              read-write-timeout: 30000
+              read-write-timeout: 120000
+              limit-nofile: 65535
               log-level: '$effectiveLogLevel'
             """.trimIndent()
         )
@@ -588,7 +633,7 @@ class ExPickoVpnService : VpnService() {
             if (operationSeq.get() != opId) return
 
             if (tunnelEstablished) {
-                val wgMtu = WireGuardManager.parseConf(rawConf).mtu.coerceIn(1280, 1340)
+                val wgMtu = WireGuardManager.parseConf(rawConf).mtu.coerceIn(1280, 1420)
                 attachHevTunToRunningXray(
                     name = name,
                     settings = wgSettings,

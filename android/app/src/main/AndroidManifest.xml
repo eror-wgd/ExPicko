@@ -215,7 +215,8 @@
             android:name=".ExPickoVpnService"
             android:exported="false"
             android:foregroundServiceType="specialUse"
-            android:permission="android.permission.BIND_VPN_SERVICE">
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:process=":vpn">
             <intent-filter>
                 <action android:name="android.net.VpnService" />
             </intent-filter>
@@ -228,6 +229,7 @@
             android:name="com.wireguard.android.backend.GoBackend$VpnService"
             android:exported="true"
             android:permission="android.permission.BIND_VPN_SERVICE"
+            android:process=":vpn"
             tools:replace="android:exported">
             <intent-filter>
                 <action android:name="android.net.VpnService" />

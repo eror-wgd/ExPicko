@@ -225,9 +225,6 @@ class LocalDnsTunnelLoop(
     private fun registerNetworkEpochWatcher() {
         try {
             val cm = vpnService.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-            val req = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     needsChannelRebind.set(true)
@@ -239,7 +236,7 @@ class LocalDnsTunnelLoop(
                     nioSelector?.wakeup()
                 }
             }
-            cm.registerNetworkCallback(req, cb)
+            cm.registerDefaultNetworkCallback(cb)
             networkCallback = cb
         } catch (_: Throwable) {
         }

@@ -29,7 +29,7 @@ object WireGuardManager {
         var privateKey = ""
         val addresses = mutableListOf<String>()
         val dnsServers = mutableListOf<String>()
-        var mtu = 1280
+        var mtu = 1380
         var reserved: List<Int>? = null
 
         val peers = mutableListOf<ParsedPeer>()
@@ -209,7 +209,7 @@ object WireGuardManager {
         sb.append("PrivateKey = ").append(parsed.privateKey.trim()).append('\n')
         sb.append("Address = ").append(effectiveAddrs.joinToString(", ")).append('\n')
         sb.append("DNS = ").append(effectiveDns.joinToString(", ")).append('\n')
-        sb.append("MTU = ").append(parsed.mtu.coerceIn(1280, 1340)).append('\n')
+        sb.append("MTU = ").append(parsed.mtu.coerceIn(1280, 1420)).append('\n')
 
         for (peer in parsed.peers) {
             if (!isValidCurve25519Key(peer.publicKey)) continue
@@ -267,7 +267,7 @@ object WireGuardManager {
         val wgSettings = JSONObject().apply {
             put("secretKey", parsed.privateKey)
             put("address", JSONArray(parsed.addresses))
-            put("mtu", parsed.mtu.coerceIn(1280, 1340))
+            put("mtu", parsed.mtu.coerceIn(1280, 1420))
             put("domainStrategy", "ForceIP")
             if (parsed.reserved != null) {
                 put("reserved", JSONArray(parsed.reserved))
@@ -355,7 +355,7 @@ object WireGuardManager {
         val wgSettings = JSONObject().apply {
             put("secretKey", parsed.privateKey)
             put("address", JSONArray(parsed.addresses))
-            put("mtu", parsed.mtu.coerceIn(1280, 1340))
+            put("mtu", parsed.mtu.coerceIn(1280, 1420))
             put("domainStrategy", "ForceIP")
             if (parsed.reserved != null) {
                 put("reserved", JSONArray(parsed.reserved))

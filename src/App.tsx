@@ -189,7 +189,14 @@ function AppContent() {
     return () => document.removeEventListener('visibilitychange', onVisChange);
   }, []);
 
-  const [coldLaunch] = useState<boolean>(() => nativeConsumeColdLaunch());
+  const [coldLaunch] = useState<boolean>(() => {
+    const initial = nativeGetVpnState();
+    if (initial && (initial.status === 'connected' || initial.status === 'connecting')) {
+      nativeConsumeColdLaunch();
+      return false;
+    }
+    return nativeConsumeColdLaunch();
+  });
   const [showSplash, setShowSplash] = useState<boolean>(coldLaunch);
   const [splashFading, setSplashFading] = useState(false);
 
@@ -640,6 +647,9 @@ function AppContent() {
         rxSpeedBps: ev.rxSpeedBps,
         txSpeedBps: ev.txSpeedBps,
       }));
+      if (ev.status === 'connected' || ev.status === 'connecting') {
+        setShowSplash(false);
+      }
       if (ev.error && (ev.errorTimestamp || 0) > lastErrorTsRef.current) {
         lastErrorTsRef.current = ev.errorTimestamp || Date.now();
         showToast(ev.error, true);

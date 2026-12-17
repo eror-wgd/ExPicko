@@ -61,7 +61,7 @@ class NativeBridge(private val activity: MainActivity) {
     @JavascriptInterface
     fun getVpnState(): String {
         return try {
-            VpnStateHolder.snapshot.toJson()
+            activity.getCurrentVpnStateJson()
         } catch (_: Throwable) {
             "{}"
         }

@@ -1,8 +1,13 @@
 package com.expicko.vpn
 
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONObject
+import java.io.File
 
 data class VpnSnapshot(
     val status: String = "disconnected",
@@ -33,6 +38,11 @@ data class VpnSnapshot(
 }
 
 object VpnStateHolder {
+    private const val META_FILE = "vpn_state_meta.json"
+
+    @Volatile
+    var appContext: Context? = null
+
     @Volatile
     var snapshot: VpnSnapshot = VpnSnapshot()
         private set
@@ -51,10 +61,93 @@ object VpnStateHolder {
     var listener: ((VpnSnapshot) -> Unit)? = null
 
     fun update(next: VpnSnapshot) {
-        if (snapshot == next) return
+        val prev = snapshot
+        if (prev == next) return
         snapshot = next
-        if (uiVisible) {
+
+        val lifecycleChanged = prev.status != next.status ||
+            prev.configId != next.configId ||
+            prev.wgFallbackToDns != next.wgFallbackToDns ||
+            prev.activeDnsUsed != next.activeDnsUsed ||
+            prev.errorTimestamp != next.errorTimestamp
+
+        val ctx = appContext
+        if (lifecycleChanged && ctx != null) {
+            writeLifecycleMeta(ctx, next)
+        }
+
+        if (uiVisible || lifecycleChanged) {
             listener?.invoke(next)
+            if (ctx != null) {
+                try {
+                    val intent = Intent(ExPickoVpnService.ACTION_VPN_STATE)
+                        .setPackage(ctx.packageName)
+                        .putExtra(ExPickoVpnService.EXTRA_SNAPSHOT, next.toJson())
+                    ctx.sendBroadcast(intent)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    private fun writeLifecycleMeta(ctx: Context, next: VpnSnapshot) {
+        try {
+            val file = File(ctx.filesDir, META_FILE)
+            if (next.status == "disconnected" && next.error == null) {
+                if (file.exists()) file.delete()
+                return
+            }
+            val meta = JSONObject().apply {
+                put("status", next.status)
+                if (next.configId != null) put("configId", next.configId) else put("configId", JSONObject.NULL)
+                put("wgFallbackToDns", next.wgFallbackToDns)
+                if (next.activeDnsUsed != null) put("activeDnsUsed", next.activeDnsUsed) else put("activeDnsUsed", JSONObject.NULL)
+                put("rxBytes", 0L)
+                put("txBytes", 0L)
+                put("rxSpeedBps", 0L)
+                put("txSpeedBps", 0L)
+                if (next.error != null) put("error", next.error)
+                put("errorTimestamp", next.errorTimestamp)
+            }
+            val tmp = File(ctx.filesDir, "$META_FILE.tmp")
+            tmp.writeText(meta.toString())
+            if (!tmp.renameTo(file)) {
+                file.writeText(meta.toString())
+                tmp.delete()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun hasActiveSystemVpn(ctx: Context): Boolean {
+        return try {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+            @Suppress("DEPRECATION")
+            val nets = cm.allNetworks
+            for (n in nets) {
+                val caps = cm.getNetworkCapabilities(n) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return true
+            }
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun readFallbackSnapshotJson(ctx: Context): String {
+        return try {
+            val file = File(ctx.filesDir, META_FILE)
+            if (!file.exists()) return VpnSnapshot().toJson()
+            val raw = file.readText()
+            val obj = JSONObject(raw)
+            val st = obj.optString("status", "disconnected")
+            if ((st == "connected" || st == "connecting") && !hasActiveSystemVpn(ctx)) {
+                VpnSnapshot().toJson()
+            } else {
+                raw
+            }
+        } catch (_: Throwable) {
+            VpnSnapshot().toJson()
         }
     }
 }

@@ -55,13 +55,22 @@ object NetworkProbe {
                 for (datName in listOf("geoip.dat", "geosite.dat")) {
                     val outFile = java.io.File(assetDir, datName)
                     if (!outFile.exists() || outFile.length() == 0L) {
+                        val tmpFile = java.io.File(assetDir, "$datName.${android.os.Process.myPid()}.tmp")
                         try {
                             appCtx.assets.open(datName).use { input ->
-                                outFile.outputStream().use { output ->
+                                tmpFile.outputStream().use { output ->
                                     input.copyTo(output)
                                 }
                             }
+                            if (tmpFile.length() > 0L && (!outFile.exists() || outFile.length() == 0L)) {
+                                if (!tmpFile.renameTo(outFile)) {
+                                    tmpFile.delete()
+                                }
+                            } else {
+                                tmpFile.delete()
+                            }
                         } catch (_: Throwable) {
+                            try { tmpFile.delete() } catch (_: Throwable) {}
                         }
                     }
                 }
