@@ -336,13 +336,29 @@ function sanitizeCustomXrayJson(
     });
   }
 
+  const {stats: customStats, ...restCustom} = custom;
+  const basePolicy =
+    custom.policy && typeof custom.policy === 'object'
+      ? {...(custom.policy as Record<string, unknown>)}
+      : {
+          levels: {'8': {handshake: 4, connIdle: 300, uplinkOnly: 1, downlinkOnly: 1}},
+          ...(!settings.useHevTun
+            ? {system: {statsOutboundUplink: true, statsOutboundDownlink: true}}
+            : {}),
+        };
+
+  if (settings.useHevTun && basePolicy.system && typeof basePolicy.system === 'object') {
+    const sys = {...(basePolicy.system as Record<string, unknown>)};
+    delete sys.statsOutboundUplink;
+    delete sys.statsOutboundDownlink;
+    if (Object.keys(sys).length > 0) basePolicy.system = sys;
+    else delete basePolicy.system;
+  }
+
   return {
-    ...custom,
-    stats: custom.stats || {},
-    policy: custom.policy || {
-      levels: {'8': {handshake: 4, connIdle: 300, uplinkOnly: 1, downlinkOnly: 1}},
-      system: {statsOutboundUplink: true, statsOutboundDownlink: true},
-    },
+    ...restCustom,
+    ...(!settings.useHevTun ? {stats: customStats || {}} : {}),
+    policy: basePolicy,
     inbounds: [...inbounds, ...customInbounds],
     dns: dnsObj,
     ...(routingObj ? {routing: routingObj} : {}),
@@ -417,13 +433,22 @@ export function buildXrayConfigJson(cfg: VpnConfig, settings: V2raySettings): st
   }
   dnsServers.push(settings.vpnDns || '9.9.9.9');
 
+  const xrayLogLevel =
+    settings.hevTunLogLevel === 'warn'
+      ? 'warning'
+      : settings.hevTunLogLevel || 'error';
+
+  const policyConfig: Record<string, unknown> = {
+    levels: {'8': {handshake: 4, connIdle: 300, uplinkOnly: 1, downlinkOnly: 1}},
+  };
+  if (!settings.useHevTun) {
+    policyConfig.system = {statsOutboundUplink: true, statsOutboundDownlink: true};
+  }
+
   const fullConfig: Record<string, unknown> = {
-    log: {loglevel: settings.hevTunLogLevel === 'none' ? 'none' : settings.hevTunLogLevel || 'warning'},
-    stats: {},
-    policy: {
-      levels: {'8': {handshake: 4, connIdle: 300, uplinkOnly: 1, downlinkOnly: 1}},
-      system: {statsOutboundUplink: true, statsOutboundDownlink: true},
-    },
+    log: {loglevel: xrayLogLevel},
+    ...(!settings.useHevTun ? {stats: {}} : {}),
+    policy: policyConfig,
     dns: {
       servers: dnsServers,
       queryStrategy: settings.preferIpv6 ? 'UseIP' : 'UseIPv4',

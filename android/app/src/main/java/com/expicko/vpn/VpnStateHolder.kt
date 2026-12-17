@@ -1,5 +1,7 @@
 package com.expicko.vpn
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONObject
 
 data class VpnSnapshot(
@@ -35,8 +37,15 @@ object VpnStateHolder {
     var snapshot: VpnSnapshot = VpnSnapshot()
         private set
 
+    private val _uiVisibleFlow = MutableStateFlow(false)
+    val uiVisibleFlow: StateFlow<Boolean> = _uiVisibleFlow
+
     @Volatile
     var uiVisible: Boolean = false
+        set(value) {
+            field = value
+            _uiVisibleFlow.value = value
+        }
 
     @Volatile
     var listener: ((VpnSnapshot) -> Unit)? = null

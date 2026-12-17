@@ -223,7 +223,9 @@ object NetworkProbe {
             try {
                 dnsPingExecutor.execute {
                     try {
-                        val ms = pingUdpDns(ep.first, ep.second, 1300) ?: pingTcpDns(ep.first, ep.second, 1200)
+                        val ms = pingUdpDns(ep.first, ep.second, 700)
+                            ?: pingUdpDns(ep.first, ep.second, 850)
+                            ?: pingTcpDns(ep.first, ep.second, 850)
                         if (ms != null) {
                             aliveFlags.set(idx, 1)
                         }
@@ -242,7 +244,7 @@ object NetworkProbe {
         }
 
         try {
-            allDone.await(1600L, TimeUnit.MILLISECONDS)
+            allDone.await(1800L, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
         }
 

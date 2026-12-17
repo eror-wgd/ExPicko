@@ -29,7 +29,7 @@ object WireGuardManager {
         var privateKey = ""
         val addresses = mutableListOf<String>()
         val dnsServers = mutableListOf<String>()
-        var mtu = 1420
+        var mtu = 1280
         var reserved: List<Int>? = null
 
         val peers = mutableListOf<ParsedPeer>()
@@ -208,7 +208,7 @@ object WireGuardManager {
         val wgSettings = JSONObject().apply {
             put("secretKey", parsed.privateKey)
             put("address", JSONArray(parsed.addresses))
-            put("mtu", parsed.mtu)
+            put("mtu", parsed.mtu.coerceIn(1280, 1340))
             put("domainStrategy", "ForceIP")
             if (parsed.reserved != null) {
                 put("reserved", JSONArray(parsed.reserved))
@@ -218,7 +218,7 @@ object WireGuardManager {
 
         val cleanDnsIps = parsed.dnsServers.map { ep ->
             NetworkProbe.parseHostPort(ep, "1.1.1.1", 53).first
-        }.plus("1.1.1.1").distinct()
+        }.filter { !it.contains(':') }.plus("1.1.1.1").distinct()
 
         return JSONObject().apply {
             put("log", JSONObject().apply { put("loglevel", "none") })
@@ -296,7 +296,7 @@ object WireGuardManager {
         val wgSettings = JSONObject().apply {
             put("secretKey", parsed.privateKey)
             put("address", JSONArray(parsed.addresses))
-            put("mtu", parsed.mtu)
+            put("mtu", parsed.mtu.coerceIn(1280, 1340))
             put("domainStrategy", "ForceIP")
             if (parsed.reserved != null) {
                 put("reserved", JSONArray(parsed.reserved))
@@ -322,9 +322,15 @@ object WireGuardManager {
             })
         }
 
-        val cleanDnsIps = parsed.dnsServers.map { ep ->
+        val rawDnsIps = parsed.dnsServers.map { ep ->
             NetworkProbe.parseHostPort(ep, "9.9.9.9", 53).first
-        }.distinct().ifEmpty { listOf("9.9.9.9") }
+        }.distinct()
+        val filteredDnsIps = if (preferIpv6) {
+            rawDnsIps
+        } else {
+            rawDnsIps.filter { !it.contains(':') }.ifEmpty { rawDnsIps }
+        }
+        val cleanDnsIps = filteredDnsIps.ifEmpty { listOf("9.9.9.9") }
 
         val privateCidrs = JSONArray(
             listOf(

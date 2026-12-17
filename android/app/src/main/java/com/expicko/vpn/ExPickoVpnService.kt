@@ -16,6 +16,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -247,7 +248,7 @@ class ExPickoVpnService : VpnService() {
     ) {
         if (xrayJson.isBlank()) throw IllegalStateException("Empty Xray configuration")
 
-        val mtu = settings.optInt("vpnMtu", 1500).coerceIn(1280, 9000)
+        val mtu = settings.optInt("vpnMtu", 1400).coerceIn(1280, 9000)
         val vpnDns = settings.optString("vpnDns", "9.9.9.9").trim().ifEmpty { "9.9.9.9" }
         val useHevTun = settings.optBoolean("useHevTun", true)
         val socksPort = settings.optInt("socksPort", 10808)
@@ -318,7 +319,11 @@ class ExPickoVpnService : VpnService() {
             var prevTx = 0L
             var prevPollMs = System.currentTimeMillis()
             while (isActive) {
-                delay(if (VpnStateHolder.uiVisible) 2000 else 4000)
+                if (!VpnStateHolder.uiVisible) {
+                    VpnStateHolder.uiVisibleFlow.first { it }
+                } else {
+                    delay(2000)
+                }
                 if (!VpnStateHolder.uiVisible) continue
                 val nowMs = System.currentTimeMillis()
                 val dtSec = maxOf(1L, (nowMs - prevPollMs) / 1000L)
@@ -366,6 +371,7 @@ class ExPickoVpnService : VpnService() {
         preferIpv6: Boolean
     ) {
         val ipv6Line = if (preferIpv6) "\n              ipv6: 'fd00:10:10::1'" else ""
+        val effectiveLogLevel = if (hevLogLevel == "debug" || hevLogLevel == "info") hevLogLevel else "error"
         tproxyConf.writeText(
             """
             tunnel:
@@ -380,11 +386,11 @@ class ExPickoVpnService : VpnService() {
             misc:
               task-stack-size: 81920
               tcp-buffer-size: 65536
-              udp-recv-buffer-size: 524288
-              udp-copy-buffer-nums: 10
+              udp-recv-buffer-size: 131072
+              udp-copy-buffer-nums: 8
               connect-timeout: 5000
-              read-write-timeout: 60000
-              log-level: '$hevLogLevel'
+              read-write-timeout: 30000
+              log-level: '$effectiveLogLevel'
             """.trimIndent()
         )
     }
@@ -395,7 +401,7 @@ class ExPickoVpnService : VpnService() {
         tunMtuOverride: Int? = null,
         dnsServers: List<String> = emptyList()
     ) {
-        val baseMtu = settings.optInt("vpnMtu", 1500).coerceIn(1280, 9000)
+        val baseMtu = settings.optInt("vpnMtu", 1400).coerceIn(1280, 9000)
         val mtu = (tunMtuOverride?.let { minOf(baseMtu, it) } ?: baseMtu).coerceIn(1280, 9000)
         val vpnDns = settings.optString("vpnDns", "9.9.9.9").trim().ifEmpty { "9.9.9.9" }
         val socksPort = settings.optInt("socksPort", 10808)
@@ -487,7 +493,7 @@ class ExPickoVpnService : VpnService() {
             if (operationSeq.get() != opId) return
 
             if (tunnelEstablished) {
-                val wgMtu = WireGuardManager.parseConf(rawConf).mtu.coerceIn(1280, 1420)
+                val wgMtu = WireGuardManager.parseConf(rawConf).mtu.coerceIn(1280, 1340)
                 attachHevTunToRunningXray(
                     name = name,
                     settings = wgSettings,
@@ -535,13 +541,13 @@ class ExPickoVpnService : VpnService() {
      * send real application payloads (HTTP HEAD + DNS-over-TCP) and verify remote server replies.
      */
     private suspend fun probeSocks5WireGuard(opId: Long, socksPort: Int): Boolean {
-        delay(250)
+        delay(200)
         for (attempt in 0 until 2) {
             if (operationSeq.get() != opId) return false
             if (probeSocks5HttpHead(socksPort)) return true
             if (operationSeq.get() != opId) return false
             if (probeSocks5DnsOverTcp(socksPort)) return true
-            if (attempt == 0) delay(200)
+            if (attempt == 0) delay(120)
         }
         return false
     }
@@ -612,7 +618,7 @@ class ExPickoVpnService : VpnService() {
     }
 
     private fun probeSocks5HttpHead(socksPort: Int): Boolean {
-        val sock = openSocks5TcpTunnel(socksPort, byteArrayOf(1, 1, 1, 1), 80, 1800) ?: return false
+        val sock = openSocks5TcpTunnel(socksPort, byteArrayOf(1, 1, 1, 1), 80, 1150) ?: return false
         return try {
             sock.use { s ->
                 val out = s.getOutputStream()
@@ -633,7 +639,7 @@ class ExPickoVpnService : VpnService() {
     }
 
     private fun probeSocks5DnsOverTcp(socksPort: Int): Boolean {
-        val sock = openSocks5TcpTunnel(socksPort, byteArrayOf(8, 8, 8, 8), 53, 1800) ?: return false
+        val sock = openSocks5TcpTunnel(socksPort, byteArrayOf(8, 8, 8, 8), 53, 1150) ?: return false
         return try {
             sock.use { s ->
                 val out = s.getOutputStream()
@@ -695,7 +701,7 @@ class ExPickoVpnService : VpnService() {
         val hasIpv6Dns = activeServers.any { it.first.contains(':') }
         val builder = Builder()
             .setSession(name)
-            .setMtu(1500)
+            .setMtu(2048)
             .addAddress("10.10.14.1", 32)
             .addRoute("10.10.14.2", 32)
             .addDnsServer("10.10.14.2")
@@ -761,7 +767,11 @@ class ExPickoVpnService : VpnService() {
             var prevTx = 0L
             var prevPollMs = System.currentTimeMillis()
             while (isActive) {
-                delay(if (VpnStateHolder.uiVisible) 2000 else 4000)
+                if (!VpnStateHolder.uiVisible) {
+                    VpnStateHolder.uiVisibleFlow.first { it }
+                } else {
+                    delay(2000)
+                }
                 if (!VpnStateHolder.uiVisible) continue
                 val nowMs = System.currentTimeMillis()
                 val dtSec = maxOf(1L, (nowMs - prevPollMs) / 1000L)

@@ -1,5 +1,10 @@
 package com.expicko.vpn
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import android.util.Base64
@@ -10,6 +15,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -26,8 +33,9 @@ import java.net.Socket
 import java.net.UnknownHostException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -39,10 +47,11 @@ import javax.net.SocketFactory
 /**
  * High-speed packet-level IPv4 + IPv6 DNS & DoH forwarder over Android VpnService TUN.
  * Features:
- * 1) In-memory TTL DNS response cache (instant <1ms repeat resolution for games & browsers)
- * 2) Primary-first hedged UDP forwarding (respects gaming/anti-sanction Primary DNS; falls back to Secondary in 300ms)
- * 3) Instant TCP:53 RST-ACK reply so Android DnsResolver/Chrome never stall 5-15s on TCP DNS SYN retries
- * 4) RFC 8484 DoH POST + GET fallback over VpnService-protected HTTPS socket with bootstrap DNS
+ * 1) In-memory TTL DNS response cache (zero-coroutine synchronous reply on cache hit)
+ * 2) Zero-thread inline Primary-first UDP forwarding with 220ms hedge failover
+ * 3) Epoch-tagged DatagramSocket pool cleared cleanly on active network switches (eliminates per-packet protect() IPC)
+ * 4) Instant TCP RST-ACK reply to all TCP SYNs on the DNS TUN (prevents 15s stalls on Android Private DNS port 853 & port 53)
+ * 5) RFC 8484 DoH POST + GET fallback with HTTP/2 multiplexing over VpnService-protected HTTPS socket
  */
 class LocalDnsTunnelLoop(
     private val vpnService: VpnService,
@@ -62,21 +71,28 @@ class LocalDnsTunnelLoop(
         val expiresAtMs: Long
     )
 
+    private data class PooledUdpSocket(
+        val socket: DatagramSocket,
+        val epoch: Int
+    )
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val dnsExecutor = ThreadPoolExecutor(
-        12,
-        12,
-        20L,
+        4,
+        48,
+        15L,
         TimeUnit.SECONDS,
-        LinkedBlockingQueue(),
+        SynchronousQueue(),
         ThreadFactory { r ->
             Thread(r, "expicko-dns").apply { isDaemon = true }
-        }
-    ).apply {
-        allowCoreThreadTimeOut(true)
-    }
+        },
+        ThreadPoolExecutor.CallerRunsPolicy()
+    )
     private val dnsCache = ConcurrentHashMap<String, CacheEntry>()
     private val inFlight = ConcurrentHashMap<String, CompletableFuture<ByteArray?>>()
+    private val udpPool = ConcurrentLinkedQueue<PooledUdpSocket>()
+    private val networkEpoch = AtomicInteger(1)
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var readJob: Job? = null
     val rxBytes = AtomicLong(0L)
     val txBytes = AtomicLong(0L)
@@ -138,10 +154,86 @@ class LocalDnsTunnelLoop(
     private val dohClient: OkHttpClient = OkHttpClient.Builder()
         .socketFactory(protectedSocketFactory)
         .dns(bootstrapDns)
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.SECONDS)
-        .writeTimeout(5, TimeUnit.SECONDS)
+        .dispatcher(Dispatcher().apply {
+            maxRequests = 24
+            maxRequestsPerHost = 12
+        })
+        .connectionPool(ConnectionPool(4, 30, TimeUnit.SECONDS))
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .writeTimeout(4, TimeUnit.SECONDS)
         .build()
+
+    private fun registerNetworkEpochWatcher() {
+        try {
+            val cm = vpnService.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    networkEpoch.incrementAndGet()
+                    drainUdpPool()
+                }
+
+                override fun onLost(network: Network) {
+                    networkEpoch.incrementAndGet()
+                    drainUdpPool()
+                }
+            }
+            cm.registerNetworkCallback(req, cb)
+            networkCallback = cb
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun unregisterNetworkEpochWatcher() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        try {
+            val cm = vpnService.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.unregisterNetworkCallback(cb)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun drainUdpPool() {
+        while (true) {
+            val item = udpPool.poll() ?: break
+            try {
+                item.socket.close()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun borrowUdpSocket(): PooledUdpSocket {
+        val curEpoch = networkEpoch.get()
+        while (true) {
+            val pooled = udpPool.poll() ?: break
+            if (pooled.epoch == curEpoch && !pooled.socket.isClosed) {
+                return pooled
+            }
+            try {
+                pooled.socket.close()
+            } catch (_: Throwable) {
+            }
+        }
+        val sock = DatagramSocket()
+        vpnService.protect(sock)
+        return PooledUdpSocket(sock, curEpoch)
+    }
+
+    private fun releaseOrCloseUdpSocket(entry: PooledUdpSocket?, cleanSuccess: Boolean) {
+        if (entry == null) return
+        if (cleanSuccess && entry.epoch == networkEpoch.get() && !entry.socket.isClosed && udpPool.size < 16) {
+            if (udpPool.offer(entry)) return
+        }
+        try {
+            entry.socket.close()
+        } catch (_: Throwable) {
+        }
+    }
 
     fun probeConnection(): Boolean {
         val testQuery = byteArrayOf(
@@ -164,6 +256,7 @@ class LocalDnsTunnelLoop(
     }
 
     fun start() {
+        registerNetworkEpochWatcher()
         val input = FileInputStream(tunPfd.fileDescriptor)
         val output = FileOutputStream(tunPfd.fileDescriptor)
         val outLock = Any()
@@ -185,10 +278,10 @@ class LocalDnsTunnelLoop(
                     val protocol = buf[9].toInt() and 0xFF
 
                     if (protocol == 6 && len >= ihl + 20) {
-                        val dstPort = ((buf[ihl + 2].toInt() and 0xFF) shl 8) or (buf[ihl + 3].toInt() and 0xFF)
                         val tcpFlags = buf[ihl + 13].toInt() and 0xFF
-                        // Reply immediately with TCP RST|ACK to port 53 SYN so Android netd never stalls 15s on TCP DNS fallback
-                        if (dstPort == 53 && (tcpFlags and 0x02) != 0 && (tcpFlags and 0x04) == 0) {
+                        // Reply immediately with TCP RST|ACK to ALL TCP SYNs (port 53, 853 Private DNS, 443 DDR)
+                        // so Android netd & browsers never stall 15s waiting on TCP/DoT timeouts
+                        if ((tcpFlags and 0x02) != 0 && (tcpFlags and 0x04) == 0) {
                             val rstPacket = buildIpv4TcpRstAck(buf, ihl)
                             synchronized(outLock) {
                                 try {
@@ -242,9 +335,8 @@ class LocalDnsTunnelLoop(
                     val nextHeader = buf[6].toInt() and 0xFF
 
                     if (nextHeader == 6 && len >= 60) {
-                        val dstPort = ((buf[42].toInt() and 0xFF) shl 8) or (buf[43].toInt() and 0xFF)
                         val tcpFlags = buf[53].toInt() and 0xFF
-                        if (dstPort == 53 && (tcpFlags and 0x02) != 0 && (tcpFlags and 0x04) == 0) {
+                        if ((tcpFlags and 0x02) != 0 && (tcpFlags and 0x04) == 0) {
                             val rstPacket = buildIpv6TcpRstAck(buf)
                             synchronized(outLock) {
                                 try {
@@ -299,11 +391,13 @@ class LocalDnsTunnelLoop(
     }
 
     fun stop() {
+        unregisterNetworkEpochWatcher()
         readJob?.cancel()
         readJob = null
         scope.cancel()
         inFlight.clear()
         dnsCache.clear()
+        drainUdpPool()
         try {
             dnsExecutor.shutdownNow()
         } catch (_: Exception) {
@@ -428,7 +522,7 @@ class LocalDnsTunnelLoop(
         }
         if (existing != null) {
             val shared = try {
-                existing.get(2500, TimeUnit.MILLISECONDS)
+                existing.get(1200, TimeUnit.MILLISECONDS)
             } catch (_: Exception) {
                 null
             }
@@ -523,36 +617,46 @@ class LocalDnsTunnelLoop(
     }
 
     /**
-     * Primary-first hedged UDP DNS forwarding:
-     * Queries Primary DNS immediately to respect the user's configured Primary DNS,
-     * and hedges to healthy backups only if Primary fails immediately or does not respond within 250ms.
+     * Zero-thread-hop Primary-first UDP DNS forwarding:
+     * 1) Sends directly to Primary on the caller thread with a 220ms budget (0 extra threads, 0 latches).
+     * 2) Only if Primary times out at 220ms or returns SERVFAIL/REFUSED, races all servers in parallel.
      */
     private fun forwardOverUdpHedged(query: ByteArray): ByteArray? {
         if (resolvedServers.isEmpty()) return null
         if (resolvedServers.size == 1) {
-            return sendSingleUdpQuery(resolvedServers[0], query, 1300)
+            return sendSingleUdpQuery(resolvedServers[0], query, 1100)
         }
 
-        val winner = AtomicReference<ByteArray?>(null)
-        val fallbackErrorResp = AtomicReference<ByteArray?>(null)
-        val winnerLatch = CountDownLatch(1)
-        val primaryDoneLatch = CountDownLatch(1)
-        val remainingCount = AtomicInteger(resolvedServers.size)
-        val sockets = java.util.Collections.synchronizedList(mutableListOf<DatagramSocket>())
+        // Fast inline Primary path
+        val primaryQuick = sendSingleUdpQuery(resolvedServers[0], query, 220)
+        if (primaryQuick != null && primaryQuick.size >= 12) {
+            val rcode = primaryQuick[3].toInt() and 0x0F
+            if (rcode == 0 || rcode == 3) {
+                return primaryQuick
+            }
+        }
 
-        fun queryServer(srv: ResolvedDnsServer, isPrimary: Boolean, timeoutMs: Int) {
+        // Hedge across all configured servers (Primary included in case it was just 230-400ms)
+        val winner = AtomicReference<ByteArray?>(null)
+        val fallbackErrorResp = AtomicReference<ByteArray?>(primaryQuick)
+        val winnerLatch = CountDownLatch(1)
+        val remainingCount = AtomicInteger(resolvedServers.size)
+        val activeSockets = java.util.Collections.synchronizedList(mutableListOf<DatagramSocket>())
+
+        for (srv in resolvedServers) {
             try {
                 dnsExecutor.execute {
-                    var sock: DatagramSocket? = null
+                    var entry: PooledUdpSocket? = null
+                    var cleanSuccess = false
                     try {
                         val addr = srv.addr ?: InetAddress.getByName(srv.host)
-                        sock = DatagramSocket()
-                        sockets.add(sock)
-                        vpnService.protect(sock)
-                        sock.send(DatagramPacket(query, query.size, addr, srv.port))
+                        entry = borrowUdpSocket()
+                        activeSockets.add(entry.socket)
+                        entry.socket.send(DatagramPacket(query, query.size, addr, srv.port))
 
-                        val bytes = receiveMatchingDnsReply(sock, query, timeoutMs)
+                        val bytes = receiveMatchingDnsReply(entry.socket, query, 950)
                         if (bytes != null) {
+                            cleanSuccess = true
                             val rcode = bytes[3].toInt() and 0x0F
                             if (rcode == 0 || rcode == 3) {
                                 if (winner.compareAndSet(null, bytes)) {
@@ -564,12 +668,9 @@ class LocalDnsTunnelLoop(
                         }
                     } catch (_: Exception) {
                     } finally {
-                        if (sock != null) {
-                            synchronized(sockets) { sockets.remove(sock) }
-                            try { sock.close() } catch (_: Exception) {}
-                        }
-                        if (isPrimary) {
-                            primaryDoneLatch.countDown()
+                        if (entry != null) {
+                            synchronized(activeSockets) { activeSockets.remove(entry.socket) }
+                            releaseOrCloseUdpSocket(entry, cleanSuccess)
                         }
                         if (remainingCount.decrementAndGet() <= 0) {
                             winnerLatch.countDown()
@@ -577,64 +678,55 @@ class LocalDnsTunnelLoop(
                     }
                 }
             } catch (_: Exception) {
-                if (isPrimary) primaryDoneLatch.countDown()
-                if (remainingCount.decrementAndGet() <= 0) winnerLatch.countDown()
+                if (remainingCount.decrementAndGet() <= 0) {
+                    winnerLatch.countDown()
+                }
             }
         }
-
-        queryServer(resolvedServers[0], isPrimary = true, timeoutMs = 1300)
 
         try {
-            primaryDoneLatch.await(250, TimeUnit.MILLISECONDS)
+            winnerLatch.await(1050, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
-        }
-
-        if (winner.get() == null) {
-            for (i in 1 until resolvedServers.size) {
-                queryServer(resolvedServers[i], isPrimary = false, timeoutMs = 1200)
-            }
-            try {
-                winnerLatch.await(1300, TimeUnit.MILLISECONDS)
-            } catch (_: InterruptedException) {
-            }
         }
 
         val result = winner.get() ?: fallbackErrorResp.get()
         if (winner.get() != null) {
-            synchronized(sockets) {
-                for (s in sockets) {
+            synchronized(activeSockets) {
+                for (s in activeSockets) {
                     try { s.close() } catch (_: Exception) {}
                 }
-                sockets.clear()
+                activeSockets.clear()
             }
         }
         return result
     }
 
     private fun sendSingleUdpQuery(srv: ResolvedDnsServer, query: ByteArray, timeoutMs: Int): ByteArray? {
-        var socket: DatagramSocket? = null
+        var entry: PooledUdpSocket? = null
+        var cleanSuccess = false
         return try {
             val addr = srv.addr ?: InetAddress.getByName(srv.host)
-            socket = DatagramSocket()
-            vpnService.protect(socket)
-            socket.send(DatagramPacket(query, query.size, addr, srv.port))
-            receiveMatchingDnsReply(socket, query, timeoutMs)
+            entry = borrowUdpSocket()
+            entry.socket.send(DatagramPacket(query, query.size, addr, srv.port))
+            val res = receiveMatchingDnsReply(entry.socket, query, timeoutMs)
+            cleanSuccess = res != null
+            res
         } catch (_: Exception) {
             null
         } finally {
-            try { socket?.close() } catch (_: Exception) {}
+            releaseOrCloseUdpSocket(entry, cleanSuccess)
         }
     }
 
     private fun forwardOverTcpSequential(query: ByteArray): ByteArray? {
-        for (srv in resolvedServers) {
+        for (srv in resolvedServers.take(2)) {
             var sock: Socket? = null
             try {
                 val addr = srv.addr ?: InetAddress.getByName(srv.host)
                 sock = Socket()
                 vpnService.protect(sock)
-                sock.soTimeout = 1000
-                sock.connect(InetSocketAddress(addr, srv.port), 900)
+                sock.soTimeout = 650
+                sock.connect(InetSocketAddress(addr, srv.port), 550)
                 val out = sock.getOutputStream()
                 val inp = sock.getInputStream()
                 val lenPrefix = byteArrayOf(
