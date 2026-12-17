@@ -660,19 +660,17 @@ class ExPickoVpnService : VpnService() {
         wgFallback: Boolean,
         isSecret: Boolean
     ) {
-        // Verify reachability BEFORE opening Android TUN so unreachable DNS/DoH never triggers ERR_NETWORK_CHANGED
-        if (!wgFallback) {
-            val reachable = if (mode == "DOH") {
-                NetworkProbe.probeDohReachable(dohUrl)
-            } else {
-                NetworkProbe.probeDnsReachable(dnsServers)
-            }
-            if (!reachable) {
-                throw IllegalStateException(
-                    if (mode == "DOH") "DoH server unreachable"
-                    else "DNS server unreachable"
-                )
-            }
+        // Verify reachability BEFORE opening Android TUN so unreachable DNS/DoH never triggers ERR_NETWORK_CHANGED or fake-connects
+        val reachable = if (mode == "DOH") {
+            NetworkProbe.probeDohReachable(dohUrl)
+        } else {
+            NetworkProbe.probeDnsReachable(dnsServers)
+        }
+        if (!reachable) {
+            throw IllegalStateException(
+                if (mode == "DOH") "DoH server unreachable"
+                else "DNS server unreachable"
+            )
         }
 
         val hasIpv6Dns = dnsServers.any { it.first.contains(':') }

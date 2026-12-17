@@ -17,6 +17,8 @@ import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 object NetworkProbe {
     @Volatile
@@ -199,7 +201,37 @@ object NetworkProbe {
     }
 
     fun probeDnsReachable(endpoints: List<Pair<String, Int>>): Boolean {
-        return pingDnsEndpointsParallel(endpoints, 2200L) != null
+        if (endpoints.isEmpty()) return false
+        val anyOk = AtomicBoolean(false)
+        val remaining = AtomicInteger(endpoints.size)
+        val signal = CountDownLatch(1)
+        for ((h, p) in endpoints) {
+            try {
+                dnsPingExecutor.execute {
+                    try {
+                        val ms = pingUdpDns(h, p) ?: pingTcpDns(h, p, 1500)
+                        if (ms != null) {
+                            anyOk.set(true)
+                            signal.countDown()
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        if (remaining.decrementAndGet() == 0) {
+                            signal.countDown()
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                if (remaining.decrementAndGet() == 0) {
+                    signal.countDown()
+                }
+            }
+        }
+        try {
+            signal.await(2200L, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+        }
+        return anyOk.get()
     }
 
     fun probeDohReachable(dohUrl: String?): Boolean {
