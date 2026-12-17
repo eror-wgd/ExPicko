@@ -246,6 +246,7 @@ object WireGuardManager {
         val httpPort = settings.optInt("httpPort", 10809)
         val addHttp = settings.optBoolean("addHttpProxyToVpn", false)
         val preferIpv6 = settings.optBoolean("preferIpv6", false)
+        val useHevTun = settings.optBoolean("useHevTun", true)
 
         val inbounds = JSONArray()
         inbounds.put(
@@ -340,8 +341,10 @@ object WireGuardManager {
         )
 
         val root = JSONObject().apply {
-            put("log", JSONObject().apply { put("loglevel", "warning") })
-            put("stats", JSONObject())
+            put("log", JSONObject().apply { put("loglevel", "error") })
+            if (!useHevTun) {
+                put("stats", JSONObject())
+            }
             put("policy", JSONObject().apply {
                 put("levels", JSONObject().apply {
                     put("8", JSONObject().apply {
@@ -351,10 +354,12 @@ object WireGuardManager {
                         put("downlinkOnly", 1)
                     })
                 })
-                put("system", JSONObject().apply {
-                    put("statsOutboundUplink", true)
-                    put("statsOutboundDownlink", true)
-                })
+                if (!useHevTun) {
+                    put("system", JSONObject().apply {
+                        put("statsOutboundUplink", true)
+                        put("statsOutboundDownlink", true)
+                    })
+                }
             })
             put("dns", JSONObject().apply {
                 put("servers", JSONArray(cleanDnsIps))

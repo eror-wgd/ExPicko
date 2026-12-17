@@ -49,6 +49,8 @@ class MainActivity : AppCompatActivity() {
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
     private var safeTopDp = 0f
     private var safeBottomDp = 0f
+    @Volatile
+    private var isUiForeground = false
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -72,6 +74,11 @@ class MainActivity : AppCompatActivity() {
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        try {
+            webView.onResume()
+            webView.resumeTimers()
+        } catch (_: Throwable) {
+        }
         val cb = fileUploadCallback
         fileUploadCallback = null
         if (cb == null) return@registerForActivityResult
@@ -272,8 +279,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         VpnStateHolder.listener = { snapshot ->
-            val escaped = JSONObject.quote(snapshot.toJson())
-            safeEvalJs("window.__expickoNativeEvent && window.__expickoNativeEvent($escaped);")
+            if (isUiForeground) {
+                val escaped = JSONObject.quote(snapshot.toJson())
+                safeEvalJs("window.__expickoNativeEvent && window.__expickoNativeEvent($escaped);")
+            }
         }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -315,7 +324,30 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    override fun onStart() {
+        super.onStart()
+        isUiForeground = true
+        try {
+            webView.onResume()
+            webView.resumeTimers()
+        } catch (_: Throwable) {
+        }
+        val escaped = JSONObject.quote(VpnStateHolder.snapshot.toJson())
+        safeEvalJs("window.__expickoNativeEvent && window.__expickoNativeEvent($escaped);")
+    }
+
+    override fun onStop() {
+        isUiForeground = false
+        try {
+            webView.onPause()
+            webView.pauseTimers()
+        } catch (_: Throwable) {
+        }
+        super.onStop()
+    }
+
     override fun onDestroy() {
+        isUiForeground = false
         if (!isChangingConfigurations) {
             AppLaunchState.markColdLaunch()
         }

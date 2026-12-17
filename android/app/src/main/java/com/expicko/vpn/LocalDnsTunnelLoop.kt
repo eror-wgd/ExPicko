@@ -24,9 +24,12 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.UnknownHostException
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -60,8 +63,20 @@ class LocalDnsTunnelLoop(
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val dnsExecutor = Executors.newCachedThreadPool()
+    private val dnsExecutor = ThreadPoolExecutor(
+        12,
+        12,
+        20L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(),
+        ThreadFactory { r ->
+            Thread(r, "expicko-dns").apply { isDaemon = true }
+        }
+    ).apply {
+        allowCoreThreadTimeOut(true)
+    }
     private val dnsCache = ConcurrentHashMap<String, CacheEntry>()
+    private val inFlight = ConcurrentHashMap<String, CompletableFuture<ByteArray?>>()
     private var readJob: Job? = null
     val rxBytes = AtomicLong(0L)
     val txBytes = AtomicLong(0L)
@@ -259,6 +274,7 @@ class LocalDnsTunnelLoop(
         readJob?.cancel()
         readJob = null
         scope.cancel()
+        inFlight.clear()
         dnsCache.clear()
         try {
             dnsExecutor.shutdownNow()
@@ -293,6 +309,71 @@ class LocalDnsTunnelLoop(
         return sb.toString()
     }
 
+    private fun extractMinTtlSeconds(resp: ByteArray): Long {
+        if (resp.size < 12) return 90L
+        val qCount = ((resp[4].toInt() and 0xFF) shl 8) or (resp[5].toInt() and 0xFF)
+        val aCount = ((resp[6].toInt() and 0xFF) shl 8) or (resp[7].toInt() and 0xFF)
+        if (aCount <= 0) return 60L
+        var pos = 12
+        val len = resp.size
+
+        fun skipName(): Boolean {
+            var jumps = 0
+            while (pos < len && jumps < 32) {
+                val l = resp[pos].toInt() and 0xFF
+                if (l == 0) {
+                    pos += 1
+                    return true
+                }
+                if ((l and 0xC0) == 0xC0) {
+                    pos += 2
+                    return pos <= len
+                }
+                pos += 1 + l
+                jumps++
+            }
+            return false
+        }
+
+        for (i in 0 until qCount) {
+            if (!skipName() || pos + 4 > len) return 90L
+            pos += 4
+        }
+
+        var minTtl: Long? = null
+        for (i in 0 until aCount) {
+            if (!skipName() || pos + 10 > len) break
+            val ttl = ((resp[pos + 4].toLong() and 0xFF) shl 24) or
+                ((resp[pos + 5].toLong() and 0xFF) shl 16) or
+                ((resp[pos + 6].toLong() and 0xFF) shl 8) or
+                (resp[pos + 7].toLong() and 0xFF)
+            val rdLen = ((resp[pos + 8].toInt() and 0xFF) shl 8) or (resp[pos + 9].toInt() and 0xFF)
+            pos += 10
+            if (pos + rdLen > len) break
+            if (minTtl == null || ttl < minTtl) {
+                minTtl = ttl
+            }
+            pos += rdLen
+        }
+        return (minTtl ?: 90L).coerceIn(45L, 300L)
+    }
+
+    private fun trimCacheIfNeeded(now: Long) {
+        if (dnsCache.size < 1024) return
+        val it = dnsCache.entries.iterator()
+        while (it.hasNext()) {
+            if (it.next().value.expiresAtMs <= now) {
+                it.remove()
+            }
+        }
+        if (dnsCache.size >= 1024) {
+            val oldest = dnsCache.entries.sortedBy { it.value.expiresAtMs }.take(256)
+            for (entry in oldest) {
+                dnsCache.remove(entry.key)
+            }
+        }
+    }
+
     private fun resolveDnsWire(dnsQuery: ByteArray): ByteArray? {
         val cacheKey = extractQuestionKey(dnsQuery)
         if (cacheKey != null) {
@@ -308,29 +389,56 @@ class LocalDnsTunnelLoop(
             }
         }
 
-        val resp = if (mode == "DOH" && !dohUrl.isNullOrBlank()) {
-            forwardOverDoh(dohUrl, dnsQuery)
+        val myFuture = if (cacheKey != null) CompletableFuture<ByteArray?>() else null
+        val existing = if (cacheKey != null && myFuture != null) {
+            inFlight.putIfAbsent(cacheKey, myFuture)
         } else {
-            val udpResp = forwardOverUdpHedged(dnsQuery)
-            val isTruncated = udpResp != null && udpResp.size >= 12 && ((udpResp[2].toInt() and 0x02) != 0)
-            if (udpResp != null && !isTruncated) {
-                udpResp
-            } else {
-                forwardOverTcpSequential(dnsQuery) ?: udpResp
+            null
+        }
+        if (existing != null) {
+            val shared = try {
+                existing.get(2500, TimeUnit.MILLISECONDS)
+            } catch (_: Exception) {
+                null
+            }
+            if (shared != null && shared.size >= 12) {
+                val cloned = shared.copyOf()
+                cloned[0] = dnsQuery[0]
+                cloned[1] = dnsQuery[1]
+                return cloned
             }
         }
 
-        if (resp != null && resp.size >= 12 && cacheKey != null) {
-            val rcode = resp[3].toInt() and 0x0F
-            if (rcode == 0 || rcode == 3) {
-                if (dnsCache.size > 512) {
-                    dnsCache.clear()
+        var resp: ByteArray? = null
+        try {
+            resp = if (mode == "DOH" && !dohUrl.isNullOrBlank()) {
+                forwardOverDoh(dohUrl, dnsQuery)
+            } else {
+                val udpResp = forwardOverUdpHedged(dnsQuery)
+                val isTruncated = udpResp != null && udpResp.size >= 12 && ((udpResp[2].toInt() and 0x02) != 0)
+                if (udpResp != null && !isTruncated) {
+                    udpResp
+                } else {
+                    forwardOverTcpSequential(dnsQuery) ?: udpResp
                 }
-                val ttlMs = if (rcode == 3) 20_000L else 45_000L
-                dnsCache[cacheKey] = CacheEntry(resp.copyOf(), System.currentTimeMillis() + ttlMs)
+            }
+
+            if (resp != null && resp.size >= 12 && cacheKey != null) {
+                val rcode = resp[3].toInt() and 0x0F
+                if (rcode == 0 || rcode == 3) {
+                    val now = System.currentTimeMillis()
+                    trimCacheIfNeeded(now)
+                    val ttlMs = if (rcode == 3) 20_000L else extractMinTtlSeconds(resp) * 1000L
+                    dnsCache[cacheKey] = CacheEntry(resp.copyOf(), now + ttlMs)
+                }
+            }
+            return resp
+        } finally {
+            if (cacheKey != null && myFuture != null && existing == null) {
+                inFlight.remove(cacheKey, myFuture)
+                myFuture.complete(resp)
             }
         }
-        return resp
     }
 
     private fun forwardOverDoh(url: String, query: ByteArray): ByteArray? {
@@ -396,7 +504,7 @@ class LocalDnsTunnelLoop(
                         sock.soTimeout = timeoutMs
                         sock.send(DatagramPacket(query, query.size, addr, srv.port))
 
-                        val respBuf = ByteArray(4096)
+                        val respBuf = ByteArray(2048)
                         val respPacket = DatagramPacket(respBuf, respBuf.size)
                         sock.receive(respPacket)
                         if (respPacket.length >= 12) {
@@ -467,7 +575,7 @@ class LocalDnsTunnelLoop(
             vpnService.protect(socket)
             socket.soTimeout = timeoutMs
             socket.send(DatagramPacket(query, query.size, addr, srv.port))
-            val respBuf = ByteArray(4096)
+            val respBuf = ByteArray(2048)
             val respPacket = DatagramPacket(respBuf, respBuf.size)
             socket.receive(respPacket)
             if (respPacket.length >= 12) respBuf.copyOf(respPacket.length) else null

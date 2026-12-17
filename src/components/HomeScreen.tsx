@@ -98,6 +98,15 @@ export function HomeScreen({
 }: HomeScreenProps) {
   const [elapsedMs, setElapsedMs] = useState(0);
   const [protocolSheetOpen, setProtocolSheetOpen] = useState(false);
+  const [pageVisible, setPageVisible] = useState<boolean>(() =>
+    typeof document === 'undefined' ? true : !document.hidden
+  );
+
+  useEffect(() => {
+    const onVisChange = () => setPageVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => document.removeEventListener('visibilitychange', onVisChange);
+  }, []);
 
   useEffect(() => {
     if (connection.status !== 'connected' || !connection.connectedAt) {
@@ -106,9 +115,10 @@ export function HomeScreen({
     }
     const update = () => setElapsedMs(Date.now() - connection.connectedAt!);
     update();
+    if (!pageVisible) return;
     const timer = setInterval(update, 1000);
     return () => clearInterval(timer);
-  }, [connection.status, connection.connectedAt]);
+  }, [connection.status, connection.connectedAt, pageVisible]);
 
   const isConnected = connection.status === 'connected';
   const isConnecting = connection.status === 'connecting';
@@ -198,7 +208,9 @@ export function HomeScreen({
           <div className="absolute left-1/2 -translate-x-1/2 -bottom-24 w-[215px] h-[215px] rounded-full border border-white/40 bg-white/18 pointer-events-none" />
           {isConnected && (
             <div
-              className="absolute left-1/2 -translate-x-1/2 -bottom-16 w-[170px] h-[170px] rounded-full animate-express-ring pointer-events-none"
+              className={`absolute left-1/2 -translate-x-1/2 -bottom-16 w-[170px] h-[170px] rounded-full pointer-events-none ${
+                pageVisible ? 'animate-express-ring' : ''
+              }`}
               style={{backgroundColor: theme.connectedRing}}
             />
           )}
@@ -351,7 +363,7 @@ export function HomeScreen({
           {/* Glowing Location Pin */}
           <div className="absolute start-8 sm:start-10 top-1/2 -translate-y-1/2 flex items-center justify-center">
             <span
-              className={`w-11 h-11 rounded-full opacity-30 ${isConnected ? 'animate-express-ring' : ''}`}
+              className={`w-11 h-11 rounded-full opacity-30 ${isConnected && pageVisible ? 'animate-express-ring' : ''}`}
               style={{backgroundColor: isConnected ? theme.connected : theme.accent}}
             />
             <span

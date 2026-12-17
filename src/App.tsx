@@ -171,6 +171,15 @@ function AppContent() {
   const [weeklyData, setWeeklyData] = useState<{weekKey: string; seconds: number[]}>(() =>
     loadWeeklySeconds()
   );
+  const [pageVisible, setPageVisible] = useState<boolean>(() =>
+    typeof document === 'undefined' ? true : !document.hidden
+  );
+
+  useEffect(() => {
+    const onVisChange = () => setPageVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => document.removeEventListener('visibilitychange', onVisChange);
+  }, []);
 
   const [coldLaunch] = useState<boolean>(() => nativeConsumeColdLaunch());
   const [showSplash, setShowSplash] = useState<boolean>(coldLaunch);
@@ -610,9 +619,6 @@ function AppContent() {
       }
     };
 
-    const initial = nativeGetVpnState();
-    if (initial) applyNativeState(initial);
-
     window.__expickoNativeEvent = (eventJson: string) => {
       try {
         const parsed = JSON.parse(eventJson) as NativeVpnEvent;
@@ -620,35 +626,68 @@ function AppContent() {
       } catch {}
     };
 
-    const pollTimer = setInterval(() => {
-      const st = nativeGetVpnState();
-      if (st) applyNativeState(st);
-    }, 2500);
+    if (pageVisible) {
+      const initial = nativeGetVpnState();
+      if (initial) applyNativeState(initial);
+    }
+
+    const pollTimer = pageVisible
+      ? setInterval(() => {
+          const st = nativeGetVpnState();
+          if (st) applyNativeState(st);
+        }, 3000)
+      : null;
 
     return () => {
-      clearInterval(pollTimer);
+      if (pollTimer) clearInterval(pollTimer);
       delete window.__expickoNativeEvent;
     };
-  }, [showToast]);
+  }, [showToast, pageVisible]);
 
-  // Weekly Time Protected tracker (real connected session duration per weekday)
+  // Weekly Time Protected tracker (timestamp-based flush every 15s + on hide/disconnect to prevent 1Hz React/disk churn)
+  const weeklyLastFlushRef = useRef<number | null>(null);
   useEffect(() => {
-    if (connection.status !== 'connected') return;
-    const timer = window.setInterval(() => {
+    const flushElapsed = () => {
+      const lastTs = weeklyLastFlushRef.current;
+      if (lastTs === null) return;
+      const now = Date.now();
+      const deltaSec = Math.floor((now - lastTs) / 1000);
+      if (deltaSec <= 0) return;
+      weeklyLastFlushRef.current = lastTs + deltaSec * 1000;
       const currentKey = getCurrentWeekKey();
       const dayIdx = new Date().getDay();
       setWeeklyData((prev) => {
         const base = prev.weekKey === currentKey ? [...prev.seconds] : [0, 0, 0, 0, 0, 0, 0];
-        base[dayIdx] = (base[dayIdx] || 0) + 1;
+        base[dayIdx] = (base[dayIdx] || 0) + deltaSec;
         return {weekKey: currentKey, seconds: base};
       });
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [connection.status]);
+    };
 
-  // Browser preview traffic ticker (only used outside Android APK)
+    if (connection.status !== 'connected') {
+      flushElapsed();
+      weeklyLastFlushRef.current = null;
+      return;
+    }
+
+    if (weeklyLastFlushRef.current === null) {
+      weeklyLastFlushRef.current = Date.now();
+    } else {
+      flushElapsed();
+    }
+
+    const onVis = () => flushElapsed();
+    document.addEventListener('visibilitychange', onVis);
+
+    const timer = pageVisible ? window.setInterval(flushElapsed, 15000) : null;
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      if (timer) window.clearInterval(timer);
+    };
+  }, [connection.status, pageVisible]);
+
+  // Browser preview traffic ticker (only used outside Android APK when visible)
   useEffect(() => {
-    if (isNativeAndroid() || connection.status !== 'connected') return;
+    if (isNativeAndroid() || connection.status !== 'connected' || !pageVisible) return;
     const timer = setInterval(() => {
       setConnection((prev) => {
         if (prev.status !== 'connected') return prev;
@@ -668,7 +707,7 @@ function AppContent() {
       });
     }, 1000);
     return () => clearInterval(timer);
-  }, [connection.status]);
+  }, [connection.status, pageVisible]);
 
   const handleToggleConnect = useCallback(async () => {
     if (connection.status === 'connected' || connection.status === 'connecting') {

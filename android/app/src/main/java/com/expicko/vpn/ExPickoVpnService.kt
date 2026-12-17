@@ -332,7 +332,7 @@ class ExPickoVpnService : VpnService() {
             var prevRx = 0L
             var prevTx = 0L
             while (isActive) {
-                delay(1000)
+                delay(2000)
                 var totalRx = prevRx
                 var totalTx = prevTx
                 if (useHevTunActive) {
@@ -346,8 +346,8 @@ class ExPickoVpnService : VpnService() {
                     totalRx += downDelta
                     totalTx += upDelta
                 }
-                val rxSpeed = maxOf(0L, totalRx - prevRx)
-                val txSpeed = maxOf(0L, totalTx - prevTx)
+                val rxSpeed = maxOf(0L, (totalRx - prevRx) / 2L)
+                val txSpeed = maxOf(0L, (totalTx - prevTx) / 2L)
                 prevRx = totalRx
                 prevTx = totalTx
 
@@ -399,12 +399,14 @@ class ExPickoVpnService : VpnService() {
 
     private suspend fun attachHevTunToRunningXray(
         name: String,
-        settings: JSONObject
+        settings: JSONObject,
+        tunMtuOverride: Int? = null
     ) {
-        val mtu = settings.optInt("vpnMtu", 1500).coerceIn(1280, 9000)
+        val baseMtu = settings.optInt("vpnMtu", 1500).coerceIn(1280, 9000)
+        val mtu = (tunMtuOverride?.let { minOf(baseMtu, it) } ?: baseMtu).coerceIn(1280, 9000)
         val vpnDns = settings.optString("vpnDns", "9.9.9.9").trim().ifEmpty { "9.9.9.9" }
         val socksPort = settings.optInt("socksPort", 10808)
-        val hevLogLevel = settings.optString("hevTunLogLevel", "warn")
+        val hevLogLevel = settings.optString("hevTunLogLevel", "error")
         val ifaceRaw = settings.optString("vpnInterfaceAddress", "10.10.14.x")
         val tunIp = ifaceRaw.replace("x", "1").substringBefore("/").ifBlank { "10.10.14.1" }
         val preferIpv6 = settings.optBoolean("preferIpv6", false)
@@ -476,7 +478,8 @@ class ExPickoVpnService : VpnService() {
             if (operationSeq.get() != opId) return
 
             if (tunnelEstablished) {
-                attachHevTunToRunningXray(name, wgSettings)
+                val wgMtu = WireGuardManager.parseConf(rawConf).mtu.coerceIn(1280, 1420)
+                attachHevTunToRunningXray(name, wgSettings, tunMtuOverride = wgMtu)
                 if (operationSeq.get() != opId) return
                 startForegroundCompat(
                     "ExPickoVPN · $name",
@@ -741,11 +744,11 @@ class ExPickoVpnService : VpnService() {
             var prevRx = 0L
             var prevTx = 0L
             while (isActive) {
-                delay(1000)
+                delay(2000)
                 val rx = loop.rxBytes.get()
                 val tx = loop.txBytes.get()
-                val rxSpeed = maxOf(0L, rx - prevRx)
-                val txSpeed = maxOf(0L, tx - prevTx)
+                val rxSpeed = maxOf(0L, (rx - prevRx) / 2L)
+                val txSpeed = maxOf(0L, (tx - prevTx) / 2L)
                 prevRx = rx
                 prevTx = tx
                 VpnStateHolder.update(
