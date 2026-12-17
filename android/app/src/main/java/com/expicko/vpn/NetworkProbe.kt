@@ -215,7 +215,8 @@ object NetworkProbe {
 
     fun probeHealthyDnsRanked(endpoints: List<Pair<String, Int>>): List<Pair<String, Int>> {
         if (endpoints.isEmpty()) return emptyList()
-        val aliveFlags = java.util.concurrent.atomic.AtomicIntegerArray(endpoints.size)
+        val latencies = java.util.concurrent.atomic.AtomicLongArray(endpoints.size)
+        for (i in endpoints.indices) latencies.set(i, -1L)
         val remaining = AtomicInteger(endpoints.size)
         val allDone = CountDownLatch(1)
 
@@ -223,11 +224,11 @@ object NetworkProbe {
             try {
                 dnsPingExecutor.execute {
                     try {
-                        val ms = pingUdpDns(ep.first, ep.second, 700)
-                            ?: pingUdpDns(ep.first, ep.second, 850)
-                            ?: pingTcpDns(ep.first, ep.second, 850)
+                        val ms = pingUdpDns(ep.first, ep.second, 650)
+                            ?: pingUdpDns(ep.first, ep.second, 800)
+                            ?: pingTcpDns(ep.first, ep.second, 800)
                         if (ms != null) {
-                            aliveFlags.set(idx, 1)
+                            latencies.set(idx, ms)
                         }
                     } catch (_: Throwable) {
                     } finally {
@@ -248,9 +249,10 @@ object NetworkProbe {
         } catch (_: InterruptedException) {
         }
 
-        // Preserve the user's exact Primary -> Secondary order for all reachable endpoints;
-        // only drop dead endpoints (e.g. unreachable IPv6 on IPv4-only cellular networks).
-        return endpoints.filterIndexed { idx, _ -> aliveFlags.get(idx) == 1 }
+        return endpoints.indices
+            .filter { latencies.get(it) > 0L }
+            .sortedBy { latencies.get(it) }
+            .map { endpoints[it] }
     }
 
     fun probeDnsReachable(endpoints: List<Pair<String, Int>>): Boolean {

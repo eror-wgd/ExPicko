@@ -178,6 +178,65 @@ object WireGuardManager {
         }
     }
 
+    fun buildOfficialConfigText(
+        rawConf: String,
+        preferIpv6: Boolean,
+        fallbackDns: List<String> = listOf("9.9.9.9")
+    ): String {
+        val parsed = parseConf(rawConf)
+        if (!isValidCurve25519Key(parsed.privateKey) || parsed.peers.isEmpty()) {
+            throw IllegalStateException("WireGuard config missing PrivateKey or dialable Peer")
+        }
+
+        val effectiveAddrs = if (preferIpv6) {
+            parsed.addresses
+        } else {
+            parsed.addresses.filter { !it.contains(':') }.ifEmpty { parsed.addresses }
+        }
+
+        val rawDnsHosts = extractDnsServers(rawConf, fallbackDns)
+            .map { NetworkProbe.parseHostPort(it, "9.9.9.9", 53).first.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        val effectiveDns = if (preferIpv6) {
+            rawDnsHosts
+        } else {
+            rawDnsHosts.filter { !it.contains(':') }.ifEmpty { rawDnsHosts }
+        }.ifEmpty { listOf("9.9.9.9") }
+
+        val sb = StringBuilder()
+        sb.append("[Interface]\n")
+        sb.append("PrivateKey = ").append(parsed.privateKey.trim()).append('\n')
+        sb.append("Address = ").append(effectiveAddrs.joinToString(", ")).append('\n')
+        sb.append("DNS = ").append(effectiveDns.joinToString(", ")).append('\n')
+        sb.append("MTU = ").append(parsed.mtu.coerceIn(1280, 1340)).append('\n')
+
+        for (peer in parsed.peers) {
+            if (!isValidCurve25519Key(peer.publicKey)) continue
+            val resolvedEndpoint = resolveEndpointIfDomain(peer.endpoint)
+            val (_, port) = NetworkProbe.parseHostPort(resolvedEndpoint, "", 0)
+            if (port !in 1..65535) continue
+
+            val effectiveAllowed = if (preferIpv6) {
+                peer.allowedIPs
+            } else {
+                peer.allowedIPs.filter { !it.contains(':') }.ifEmpty { peer.allowedIPs }
+            }
+
+            sb.append("\n[Peer]\n")
+            sb.append("PublicKey = ").append(peer.publicKey.trim()).append('\n')
+            if (peer.presharedKey.isNotBlank() && isValidCurve25519Key(peer.presharedKey)) {
+                sb.append("PresharedKey = ").append(peer.presharedKey.trim()).append('\n')
+            }
+            sb.append("Endpoint = ").append(resolvedEndpoint).append('\n')
+            sb.append("AllowedIPs = ").append(effectiveAllowed.joinToString(", ")).append('\n')
+            if (peer.persistentKeepalive > 0) {
+                sb.append("PersistentKeepalive = ").append(peer.persistentKeepalive).append('\n')
+            }
+        }
+        return sb.toString()
+    }
+
     fun buildProbeJson(rawConf: String): String {
         val parsed = parseConf(rawConf)
         if (!isValidCurve25519Key(parsed.privateKey)) return ""

@@ -376,7 +376,7 @@ export function buildXrayConfigJson(cfg: VpnConfig, settings: V2raySettings): st
       sniffing: {
         enabled: settings.sniffingEnabled,
         destOverride: ['http', 'tls', ...(settings.enableFakeDns ? ['fakedns'] : [])],
-        routeOnly: false,
+        routeOnly: true,
       },
     },
   ];

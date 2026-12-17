@@ -10,6 +10,9 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
+import com.wireguard.android.backend.GoBackend
+import com.wireguard.android.backend.Tunnel
+import com.wireguard.config.Config
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,7 +28,11 @@ import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicLong
@@ -51,6 +58,12 @@ class ExPickoVpnService : VpnService() {
     private var coreController: CoreController? = null
     private var useHevTunActive = false
     private var dnsLoop: LocalDnsTunnelLoop? = null
+    private var goBackend: GoBackend? = null
+    private var activeWgTunnel: Tunnel? = null
+    @Volatile
+    private var wgGoActive = false
+    @Volatile
+    private var intentionalStop = false
 
     private var currentConfigId: String? = null
 
@@ -127,7 +140,7 @@ class ExPickoVpnService : VpnService() {
     }
 
     private suspend fun handleStart(opId: Long, payloadRaw: String) {
-        val hadTun = tunPfd != null || coreController != null || dnsLoop != null
+        val hadTun = tunPfd != null || coreController != null || dnsLoop != null || wgGoActive
         stopAllEngines(emitDisconnected = false)
         if (hadTun) {
             delay(200)
@@ -448,6 +461,13 @@ class ExPickoVpnService : VpnService() {
         useHevTunActive = true
     }
 
+    private fun getOrCreateGoBackend(): GoBackend {
+        goBackend?.let { return it }
+        return synchronized(engineLock) {
+            goBackend ?: GoBackend(applicationContext).also { goBackend = it }
+        }
+    }
+
     private suspend fun startWireGuardWithFallback(
         opId: Long,
         configId: String,
@@ -460,9 +480,86 @@ class ExPickoVpnService : VpnService() {
         val cleanDnsList = wgDnsList.map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("9.9.9.9") }
         val primaryWgDns = cleanDnsList.first()
         val exposedDnsLabel = if (isSecret) "Protected" else primaryWgDns
+        val parsed = WireGuardManager.parseConf(rawConf)
         val hasPeers = WireGuardManager.hasValidPeer(rawConf)
+        val preferIpv6 = settings.optBoolean("preferIpv6", false)
 
-        if (hasPeers) {
+        // Official native wireguard-go backend (zero SOCKS5, zero Hev/lwIP, zero Xray gVisor):
+        // Gives official-WireGuard-app latency, throughput, and minimal CPU/heat.
+        if (hasPeers && parsed.reserved == null) {
+            var officialTunnelLive = false
+            var startedTunnel: Tunnel? = null
+            val backend = getOrCreateGoBackend()
+            try {
+                val officialText = WireGuardManager.buildOfficialConfigText(
+                    rawConf = rawConf,
+                    preferIpv6 = preferIpv6,
+                    fallbackDns = cleanDnsList
+                )
+                val wgConfig = Config.parse(ByteArrayInputStream(officialText.toByteArray(Charsets.UTF_8)))
+                val tunnel = object : Tunnel {
+                    override fun getName(): String = "expicko0"
+
+                    override fun onStateChange(newState: Tunnel.State) {
+                        if (newState == Tunnel.State.DOWN && wgGoActive && !intentionalStop) {
+                            serviceScope.launch {
+                                engineMutex.withLock {
+                                    if (wgGoActive && !intentionalStop) {
+                                        wgGoActive = false
+                                        activeWgTunnel = null
+                                        stopAllEngines(emitDisconnected = true)
+                                        try {
+                                            stopForeground(STOP_FOREGROUND_REMOVE)
+                                        } catch (_: Throwable) {
+                                        }
+                                        stopSelf()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                intentionalStop = false
+                backend.setState(tunnel, Tunnel.State.UP, wgConfig)
+                activeWgTunnel = tunnel
+                wgGoActive = true
+                startedTunnel = tunnel
+
+                officialTunnelLive = probeActiveGoWireGuard(opId, backend, tunnel, cleanDnsList)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                officialTunnelLive = false
+            }
+
+            if (operationSeq.get() != opId) {
+                stopGoWireGuardOnly()
+                return
+            }
+
+            if (officialTunnelLive && startedTunnel != null) {
+                startForegroundCompat(
+                    "ExPickoVPN · $name",
+                    if (isSecret) "Connected · Protected" else "WireGuard Connected"
+                )
+                VpnStateHolder.update(
+                    VpnSnapshot(
+                        status = "connected",
+                        configId = configId,
+                        wgFallbackToDns = false,
+                        activeDnsUsed = exposedDnsLabel
+                    )
+                )
+                startGoWgStatsLoop(configId, exposedDnsLabel, backend, startedTunnel)
+                return
+            }
+
+            // Dead/filtered WireGuard peer -> bring down GoBackend cleanly before switching to DNS-only TUN
+            stopGoWireGuardOnly()
+            delay(150)
+            if (operationSeq.get() != opId) return
+        } else if (hasPeers) {
+            // Cloudflare WARP configs with custom Reserved obfuscation bytes use Xray's WireGuard outbound
             val wgSettings = JSONObject(settings.toString()).apply {
                 put("useHevTun", true)
                 put("vpnDns", NetworkProbe.parseHostPort(primaryWgDns, "9.9.9.9", 53).first)
@@ -471,8 +568,6 @@ class ExPickoVpnService : VpnService() {
             var tunnelEstablished = false
 
             try {
-                // Probe WireGuard tunnel over Xray SOCKS5 BEFORE establishing any Android TUN
-                // so a dead peer never triggers dual-TUN churn on fallback!
                 val wgXrayJson = WireGuardManager.buildXrayJson(rawConf, wgSettings)
                 NetworkProbe.ensureXrayInit(this)
                 val controller = Libv2ray.newCoreController(object : CoreCallbackHandler {
@@ -517,7 +612,6 @@ class ExPickoVpnService : VpnService() {
                 return
             }
 
-            // WireGuard handshake/peer unreachable -> stop probe-only Xray cleanly and switch to this config's DNS TUN
             stopXrayAndDnsOnly()
             delay(100)
             if (operationSeq.get() != opId) return
@@ -533,6 +627,147 @@ class ExPickoVpnService : VpnService() {
             wgFallback = true,
             isSecret = isSecret
         )
+    }
+
+    private suspend fun probeActiveGoWireGuard(
+        opId: Long,
+        backend: GoBackend,
+        tunnel: Tunnel,
+        wgDnsList: List<String>
+    ): Boolean {
+        val probeTargets = LinkedHashSet<String>()
+        for (raw in wgDnsList) {
+            val host = NetworkProbe.parseHostPort(raw, "", 53).first.trim()
+            if (host.isNotEmpty() && !host.contains(':')) {
+                probeTargets.add(host)
+            }
+        }
+        probeTargets.add("1.1.1.1")
+        probeTargets.add("8.8.8.8")
+
+        delay(150)
+        for (attempt in 0 until 2) {
+            if (operationSeq.get() != opId) return false
+            var udpOk = false
+            for (targetIp in probeTargets) {
+                if (operationSeq.get() != opId) return false
+                if (probeDirectUdpDns(targetIp, 700)) {
+                    udpOk = true
+                    break
+                }
+            }
+            val stats = try {
+                backend.getStatistics(tunnel)
+            } catch (_: Throwable) {
+                null
+            }
+            if (udpOk && (stats?.totalRx() ?: 0L) > 0L) {
+                return true
+            }
+            if (operationSeq.get() != opId) return false
+            val httpOk = probeDirectHttpHead("1.1.1.1", 1000)
+            val statsAfterHttp = try {
+                backend.getStatistics(tunnel)
+            } catch (_: Throwable) {
+                null
+            }
+            if (httpOk && (statsAfterHttp?.totalRx() ?: 0L) > 0L) {
+                return true
+            }
+            if (attempt == 0) delay(120)
+        }
+        return false
+    }
+
+    private fun probeDirectUdpDns(ip: String, timeoutMs: Int): Boolean {
+        return try {
+            val query = byteArrayOf(
+                0x2b, 0x3c, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x03, 0x63, 0x6f, 0x6d,
+                0x00, 0x00, 0x01, 0x00, 0x01
+            )
+            DatagramSocket().use { sock ->
+                sock.soTimeout = timeoutMs
+                sock.send(DatagramPacket(query, query.size, InetAddress.getByName(ip), 53))
+                val resp = ByteArray(512)
+                val pkt = DatagramPacket(resp, resp.size)
+                sock.receive(pkt)
+                pkt.length >= 12
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun probeDirectHttpHead(ip: String, timeoutMs: Int): Boolean {
+        return try {
+            Socket().use { s ->
+                s.soTimeout = timeoutMs
+                s.connect(InetSocketAddress(ip, 80), timeoutMs)
+                val out = s.getOutputStream()
+                val inp = s.getInputStream()
+                out.write("HEAD / HTTP/1.1\r\nHost: $ip\r\nConnection: close\r\n\r\n".toByteArray())
+                out.flush()
+                val buf = ByteArray(12)
+                val n = inp.read(buf)
+                n >= 4 &&
+                    buf[0] == 'H'.code.toByte() &&
+                    buf[1] == 'T'.code.toByte() &&
+                    buf[2] == 'T'.code.toByte() &&
+                    buf[3] == 'P'.code.toByte()
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun startGoWgStatsLoop(
+        configId: String,
+        activeDnsLabel: String,
+        backend: GoBackend,
+        tunnel: Tunnel
+    ) {
+        statsJob?.cancel()
+        statsJob = serviceScope.launch {
+            var prevRx = 0L
+            var prevTx = 0L
+            var prevPollMs = System.currentTimeMillis()
+            while (isActive) {
+                if (!VpnStateHolder.uiVisible) {
+                    VpnStateHolder.uiVisibleFlow.first { it }
+                } else {
+                    delay(2000)
+                }
+                if (!VpnStateHolder.uiVisible || !wgGoActive) continue
+                val nowMs = System.currentTimeMillis()
+                val dtSec = maxOf(1L, (nowMs - prevPollMs) / 1000L)
+                prevPollMs = nowMs
+                val st = try {
+                    backend.getStatistics(tunnel)
+                } catch (_: Throwable) {
+                    null
+                }
+                val totalRx = st?.totalRx() ?: prevRx
+                val totalTx = st?.totalTx() ?: prevTx
+                val rxSpeed = maxOf(0L, (totalRx - prevRx) / dtSec)
+                val txSpeed = maxOf(0L, (totalTx - prevTx) / dtSec)
+                prevRx = totalRx
+                prevTx = totalTx
+
+                VpnStateHolder.update(
+                    VpnSnapshot(
+                        status = "connected",
+                        configId = configId,
+                        wgFallbackToDns = false,
+                        activeDnsUsed = activeDnsLabel,
+                        rxBytes = totalRx,
+                        txBytes = totalTx,
+                        rxSpeedBps = rxSpeed,
+                        txSpeedBps = txSpeed
+                    )
+                )
+            }
+        }
     }
 
     /**
@@ -798,10 +1033,27 @@ class ExPickoVpnService : VpnService() {
         }
     }
 
+    private fun stopGoWireGuardOnly() {
+        if (!wgGoActive && activeWgTunnel == null) return
+        intentionalStop = true
+        try {
+            activeWgTunnel?.let { t ->
+                goBackend?.setState(t, Tunnel.State.DOWN, null)
+            }
+        } catch (_: Throwable) {
+        } finally {
+            wgGoActive = false
+            activeWgTunnel = null
+            intentionalStop = false
+        }
+    }
+
     private fun stopXrayAndDnsOnly() {
         synchronized(engineLock) {
             statsJob?.cancel()
             statsJob = null
+
+            stopGoWireGuardOnly()
 
             try { dnsLoop?.stop() } catch (_: Throwable) {}
             dnsLoop = null

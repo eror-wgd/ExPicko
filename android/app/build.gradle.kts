@@ -74,7 +74,10 @@ android {
 dependencies {
     implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar", "*.jar"))))
 
-    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
+
+    // Official WireGuard Android native GoBackend (libwg-go.so)
+    implementation("com.wireguard.android:tunnel:1.0.20260102")
 
     // AndroidX & WebView Asset Loader
     implementation("androidx.core:core-ktx:1.15.0")
