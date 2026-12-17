@@ -26,7 +26,6 @@ import java.net.Socket
 import java.net.UnknownHostException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadFactory
@@ -78,8 +77,6 @@ class LocalDnsTunnelLoop(
     }
     private val dnsCache = ConcurrentHashMap<String, CacheEntry>()
     private val inFlight = ConcurrentHashMap<String, CompletableFuture<ByteArray?>>()
-    private val udpSocketPool = ConcurrentLinkedQueue<DatagramSocket>()
-    private val preferredServerIdx = AtomicInteger(0)
     private var readJob: Job? = null
     val rxBytes = AtomicLong(0L)
     val txBytes = AtomicLong(0L)
@@ -172,7 +169,7 @@ class LocalDnsTunnelLoop(
         val outLock = Any()
 
         readJob = scope.launch {
-            val buf = ByteArray(4096)
+            val buf = ByteArray(8192)
             while (isActive) {
                 val len = try {
                     input.read(buf)
@@ -307,10 +304,6 @@ class LocalDnsTunnelLoop(
         scope.cancel()
         inFlight.clear()
         dnsCache.clear()
-        while (true) {
-            val s = udpSocketPool.poll() ?: break
-            try { s.close() } catch (_: Exception) {}
-        }
         try {
             dnsExecutor.shutdownNow()
         } catch (_: Exception) {
@@ -479,33 +472,6 @@ class LocalDnsTunnelLoop(
         }
     }
 
-    private fun borrowUdpSocket(timeoutMs: Int): DatagramSocket {
-        while (true) {
-            val s = udpSocketPool.poll() ?: break
-            if (!s.isClosed) {
-                try {
-                    s.soTimeout = timeoutMs
-                    return s
-                } catch (_: Exception) {
-                    try { s.close() } catch (_: Exception) {}
-                }
-            }
-        }
-        return DatagramSocket().apply {
-            vpnService.protect(this)
-            soTimeout = timeoutMs
-        }
-    }
-
-    private fun releaseUdpSocket(sock: DatagramSocket?) {
-        if (sock == null || sock.isClosed) return
-        if (udpSocketPool.size < 16) {
-            udpSocketPool.offer(sock)
-        } else {
-            try { sock.close() } catch (_: Exception) {}
-        }
-    }
-
     private fun receiveMatchingDnsReply(sock: DatagramSocket, query: ByteArray, timeoutMs: Int): ByteArray? {
         val respBuf = ByteArray(2048)
         val respPacket = DatagramPacket(respBuf, respBuf.size)
@@ -514,6 +480,7 @@ class LocalDnsTunnelLoop(
             val remMs = ((deadline - System.nanoTime()) / 1_000_000L).toInt()
             if (remMs <= 0) return null
             sock.soTimeout = remMs
+            respPacket.length = respBuf.size
             sock.receive(respPacket)
             if (respPacket.length >= 12 && respBuf[0] == query[0] && respBuf[1] == query[1]) {
                 return respBuf.copyOf(respPacket.length)
@@ -556,43 +523,39 @@ class LocalDnsTunnelLoop(
     }
 
     /**
-     * Adaptive Primary-first hedged UDP DNS forwarding:
-     * Queries the current best server immediately with pre-protected pooled sockets (0 Binder IPC),
-     * and hedges to backup servers after 80ms if primary lags or fails, promoting faster healthy servers.
+     * Primary-first hedged UDP DNS forwarding:
+     * Queries Primary DNS immediately to respect the user's configured Primary DNS,
+     * and hedges to healthy backups only if Primary fails immediately or does not respond within 250ms.
      */
     private fun forwardOverUdpHedged(query: ByteArray): ByteArray? {
         if (resolvedServers.isEmpty()) return null
         if (resolvedServers.size == 1) {
-            return sendSingleUdpQuery(resolvedServers[0], query, 1200)
+            return sendSingleUdpQuery(resolvedServers[0], query, 1300)
         }
 
-        val primaryIdx = preferredServerIdx.get().coerceIn(0, resolvedServers.lastIndex)
         val winner = AtomicReference<ByteArray?>(null)
         val fallbackErrorResp = AtomicReference<ByteArray?>(null)
-        val winnerIdx = AtomicInteger(-1)
         val winnerLatch = CountDownLatch(1)
         val primaryDoneLatch = CountDownLatch(1)
         val remainingCount = AtomicInteger(resolvedServers.size)
         val sockets = java.util.Collections.synchronizedList(mutableListOf<DatagramSocket>())
 
-        fun queryServer(idx: Int, srv: ResolvedDnsServer, isPrimary: Boolean, timeoutMs: Int) {
+        fun queryServer(srv: ResolvedDnsServer, isPrimary: Boolean, timeoutMs: Int) {
             try {
                 dnsExecutor.execute {
                     var sock: DatagramSocket? = null
-                    var receivedCleanly = false
                     try {
                         val addr = srv.addr ?: InetAddress.getByName(srv.host)
-                        sock = borrowUdpSocket(timeoutMs)
+                        sock = DatagramSocket()
                         sockets.add(sock)
+                        vpnService.protect(sock)
                         sock.send(DatagramPacket(query, query.size, addr, srv.port))
 
                         val bytes = receiveMatchingDnsReply(sock, query, timeoutMs)
                         if (bytes != null) {
-                            receivedCleanly = true
                             val rcode = bytes[3].toInt() and 0x0F
                             if (rcode == 0 || rcode == 3) {
                                 if (winner.compareAndSet(null, bytes)) {
-                                    winnerIdx.set(idx)
                                     winnerLatch.countDown()
                                 }
                             } else {
@@ -602,12 +565,8 @@ class LocalDnsTunnelLoop(
                     } catch (_: Exception) {
                     } finally {
                         if (sock != null) {
-                            val removed = synchronized(sockets) { sockets.remove(sock) }
-                            if (removed && receivedCleanly) {
-                                releaseUdpSocket(sock)
-                            } else {
-                                try { sock.close() } catch (_: Exception) {}
-                            }
+                            synchronized(sockets) { sockets.remove(sock) }
+                            try { sock.close() } catch (_: Exception) {}
                         }
                         if (isPrimary) {
                             primaryDoneLatch.countDown()
@@ -623,30 +582,24 @@ class LocalDnsTunnelLoop(
             }
         }
 
-        queryServer(primaryIdx, resolvedServers[primaryIdx], isPrimary = true, timeoutMs = 1100)
+        queryServer(resolvedServers[0], isPrimary = true, timeoutMs = 1300)
 
         try {
-            primaryDoneLatch.await(80, TimeUnit.MILLISECONDS)
+            primaryDoneLatch.await(250, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
         }
 
         if (winner.get() == null) {
-            for (i in resolvedServers.indices) {
-                if (i != primaryIdx) {
-                    queryServer(i, resolvedServers[i], isPrimary = false, timeoutMs = 1000)
-                }
+            for (i in 1 until resolvedServers.size) {
+                queryServer(resolvedServers[i], isPrimary = false, timeoutMs = 1200)
             }
             try {
-                winnerLatch.await(1100, TimeUnit.MILLISECONDS)
+                winnerLatch.await(1300, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
             }
         }
 
         val result = winner.get() ?: fallbackErrorResp.get()
-        val wonBy = winnerIdx.get()
-        if (wonBy in resolvedServers.indices && wonBy != primaryIdx) {
-            preferredServerIdx.compareAndSet(primaryIdx, wonBy)
-        }
         if (winner.get() != null) {
             synchronized(sockets) {
                 for (s in sockets) {
@@ -660,22 +613,16 @@ class LocalDnsTunnelLoop(
 
     private fun sendSingleUdpQuery(srv: ResolvedDnsServer, query: ByteArray, timeoutMs: Int): ByteArray? {
         var socket: DatagramSocket? = null
-        var receivedCleanly = false
         return try {
             val addr = srv.addr ?: InetAddress.getByName(srv.host)
-            socket = borrowUdpSocket(timeoutMs)
+            socket = DatagramSocket()
+            vpnService.protect(socket)
             socket.send(DatagramPacket(query, query.size, addr, srv.port))
-            val bytes = receiveMatchingDnsReply(socket, query, timeoutMs)
-            receivedCleanly = bytes != null
-            bytes
+            receiveMatchingDnsReply(socket, query, timeoutMs)
         } catch (_: Exception) {
             null
         } finally {
-            if (receivedCleanly) {
-                releaseUdpSocket(socket)
-            } else {
-                try { socket?.close() } catch (_: Exception) {}
-            }
+            try { socket?.close() } catch (_: Exception) {}
         }
     }
 

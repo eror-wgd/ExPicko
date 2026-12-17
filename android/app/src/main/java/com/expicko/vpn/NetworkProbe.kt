@@ -215,9 +215,7 @@ object NetworkProbe {
 
     fun probeHealthyDnsRanked(endpoints: List<Pair<String, Int>>): List<Pair<String, Int>> {
         if (endpoints.isEmpty()) return emptyList()
-        data class ProbeResult(val index: Int, val endpoint: Pair<String, Int>, val latencyMs: Long)
-
-        val results = Collections.synchronizedList(mutableListOf<ProbeResult>())
+        val aliveFlags = java.util.concurrent.atomic.AtomicIntegerArray(endpoints.size)
         val remaining = AtomicInteger(endpoints.size)
         val allDone = CountDownLatch(1)
 
@@ -225,9 +223,9 @@ object NetworkProbe {
             try {
                 dnsPingExecutor.execute {
                     try {
-                        val ms = pingUdpDns(ep.first, ep.second, 1100) ?: pingTcpDns(ep.first, ep.second, 1000)
+                        val ms = pingUdpDns(ep.first, ep.second, 1300) ?: pingTcpDns(ep.first, ep.second, 1200)
                         if (ms != null) {
-                            results.add(ProbeResult(idx, ep, ms))
+                            aliveFlags.set(idx, 1)
                         }
                     } catch (_: Throwable) {
                     } finally {
@@ -244,21 +242,13 @@ object NetworkProbe {
         }
 
         try {
-            allDone.await(1400L, TimeUnit.MILLISECONDS)
+            allDone.await(1600L, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
         }
 
-        return synchronized(results) {
-            results
-                .sortedWith(
-                    compareBy<ProbeResult> {
-                        val ipv6Penalty = if (it.endpoint.first.contains(':')) 15L else 0L
-                        val primaryGrace = if (it.index == 0) 0L else 12L
-                        it.latencyMs + ipv6Penalty + primaryGrace
-                    }.thenBy { it.index }
-                )
-                .map { it.endpoint }
-        }
+        // Preserve the user's exact Primary -> Secondary order for all reachable endpoints;
+        // only drop dead endpoints (e.g. unreachable IPv6 on IPv4-only cellular networks).
+        return endpoints.filterIndexed { idx, _ -> aliveFlags.get(idx) == 1 }
     }
 
     fun probeDnsReachable(endpoints: List<Pair<String, Int>>): Boolean {
