@@ -18,7 +18,8 @@ function buildStreamSettings(
 ): Record<string, unknown> {
   const type = (params.get('type') || 'tcp').toLowerCase();
   const security = (params.get('security') || 'none').toLowerCase();
-  const sni = params.get('sni') || params.get('peer') || serverHost;
+  const hostHeaderFirst = (params.get('host') || '').split(',')[0].trim();
+  const sni = params.get('sni') || params.get('peer') || hostHeaderFirst || serverHost;
   const fp = params.get('fp') || 'chrome';
   const alpnRaw = params.get('alpn');
   const allowInsecure = params.get('allowInsecure') === '1' || allowInsecureDefault;
@@ -513,14 +514,220 @@ export function buildXrayConfigJson(cfg: VpnConfig, settings: V2raySettings): st
   return JSON.stringify(fullConfig);
 }
 
+function cloneProbeOutbound(
+  ob: Record<string, unknown>,
+  keptTags: Set<string>
+): Record<string, unknown> {
+  const cloned: Record<string, unknown> = {...ob};
+  const proto = String(cloned.protocol || '').toLowerCase();
+  if (proto !== 'freedom' && proto !== 'blackhole' && proto !== 'dns' && proto !== 'loopback') {
+    cloned.mux = {enabled: false, concurrency: -1};
+  }
+  if (cloned.streamSettings && typeof cloned.streamSettings === 'object') {
+    const stream = {...(cloned.streamSettings as Record<string, unknown>)};
+    if (stream.sockopt && typeof stream.sockopt === 'object') {
+      const sockopt = {...(stream.sockopt as Record<string, unknown>)};
+      delete sockopt.interface;
+      delete sockopt.mark;
+      if (typeof sockopt.dialerProxy === 'string') {
+        const dp = sockopt.dialerProxy.trim();
+        if (!dp || !keptTags.has(dp)) {
+          delete sockopt.dialerProxy;
+        }
+      }
+      if (Object.keys(sockopt).length > 0) {
+        stream.sockopt = sockopt;
+      } else {
+        delete stream.sockopt;
+      }
+    }
+    cloned.streamSettings = stream;
+  }
+  return cloned;
+}
+
+function isValidProbeOutbound(ob: Record<string, unknown>): boolean {
+  const proto = String(ob.protocol || '').toLowerCase();
+  const settings = ob.settings;
+  if (!settings || typeof settings !== 'object') return false;
+  const s = settings as Record<string, unknown>;
+
+  if (proto === 'vless' || proto === 'vmess') {
+    if (!Array.isArray(s.vnext) || s.vnext.length === 0) return false;
+    const node = s.vnext[0] as Record<string, unknown> | undefined;
+    if (!node) return false;
+    const addr = String(node.address || '').trim();
+    const port = typeof node.port === 'number' ? node.port : parseInt(String(node.port || '0'), 10);
+    if (!addr || !Number.isFinite(port) || port < 1 || port > 65535) return false;
+    if (!Array.isArray(node.users) || node.users.length === 0) return false;
+    const user = node.users[0] as Record<string, unknown> | undefined;
+    if (!user || !String(user.id || '').trim()) return false;
+  } else if (proto === 'trojan') {
+    if (!Array.isArray(s.servers) || s.servers.length === 0) return false;
+    const srv = s.servers[0] as Record<string, unknown> | undefined;
+    if (!srv) return false;
+    const addr = String(srv.address || '').trim();
+    const port = typeof srv.port === 'number' ? srv.port : parseInt(String(srv.port || '0'), 10);
+    const pass = String(srv.password || '').trim();
+    if (!addr || !Number.isFinite(port) || port < 1 || port > 65535 || !pass) return false;
+  } else if (proto === 'shadowsocks') {
+    if (!Array.isArray(s.servers) || s.servers.length === 0) return false;
+    const srv = s.servers[0] as Record<string, unknown> | undefined;
+    if (!srv) return false;
+    const addr = String(srv.address || '').trim();
+    const port = typeof srv.port === 'number' ? srv.port : parseInt(String(srv.port || '0'), 10);
+    const method = String(srv.method || '').trim();
+    const pass = String(srv.password || '').trim();
+    if (!addr || !Number.isFinite(port) || port < 1 || port > 65535 || !method || !pass) return false;
+  } else if (proto === 'socks' || proto === 'http') {
+    if (!Array.isArray(s.servers) || s.servers.length === 0) return false;
+    const srv = s.servers[0] as Record<string, unknown> | undefined;
+    if (!srv) return false;
+    const addr = String(srv.address || '').trim();
+    const port = typeof srv.port === 'number' ? srv.port : parseInt(String(srv.port || '0'), 10);
+    if (!addr || !Number.isFinite(port) || port < 1 || port > 65535) return false;
+  } else if (proto === 'freedom') {
+    const hasFrag = Boolean(s.fragment && typeof s.fragment === 'object');
+    const hasNoise = Array.isArray(s.noises) && s.noises.length > 0;
+    if (!hasFrag && !hasNoise) return false;
+  } else {
+    return false;
+  }
+
+  const stream = ob.streamSettings as Record<string, unknown> | undefined;
+  if (stream && String(stream.security || '').toLowerCase() === 'reality') {
+    const reality = stream.realitySettings as Record<string, unknown> | undefined;
+    const pbk = String(reality?.publicKey || '').trim();
+    if (!isValidRealityPublicKey(pbk)) return false;
+  }
+  return true;
+}
+
+function buildJsonProbeConfig(cfg: VpnConfig, settings: V2raySettings): string {
+  const custom = JSON.parse(cfg.rawContent) as Record<string, unknown>;
+  if (!custom || typeof custom !== 'object' || !Array.isArray(custom.outbounds)) {
+    return '';
+  }
+
+  const outbounds = custom.outbounds.filter(
+    (x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')
+  );
+  if (outbounds.length === 0) return '';
+
+  const proxyProtocols = new Set([
+    'vless',
+    'vmess',
+    'trojan',
+    'shadowsocks',
+    'socks',
+    'http',
+  ]);
+
+  // If primary outbound is WireGuard, NetworkProbe handles it directly via WireGuardHandshakeProbe
+  const firstProxyOrWg = outbounds.find((ob) => {
+    const p = String(ob.protocol || '').toLowerCase();
+    return p === 'wireguard' || proxyProtocols.has(p);
+  });
+  if (firstProxyOrWg && String(firstProxyOrWg.protocol || '').toLowerCase() === 'wireguard') {
+    return '';
+  }
+
+  // Track dialerProxy targets so chains (e.g. proxy -> fragment) stay intact
+  const dialerTags = new Set<string>();
+  for (const ob of outbounds) {
+    const stream = ob.streamSettings as Record<string, unknown> | undefined;
+    const sockopt = stream?.sockopt as Record<string, unknown> | undefined;
+    if (typeof sockopt?.dialerProxy === 'string' && sockopt.dialerProxy.trim()) {
+      dialerTags.add(sockopt.dialerProxy.trim());
+    }
+  }
+
+  const isFragmentFreedom = (ob: Record<string, unknown>): boolean => {
+    if (String(ob.protocol || '').toLowerCase() !== 'freedom') return false;
+    const s = ob.settings as Record<string, unknown> | undefined;
+    return Boolean(
+      s &&
+        ((s.fragment && typeof s.fragment === 'object') ||
+          (Array.isArray(s.noises) && s.noises.length > 0))
+    );
+  };
+
+  // Pick exit proxy outbound: prefer valid proxy protocol NOT acting only as an intermediate dialerProxy
+  const validProxies = outbounds.filter(
+    (ob) => proxyProtocols.has(String(ob.protocol || '').toLowerCase()) && isValidProbeOutbound(ob)
+  );
+  const exitProxies = validProxies.filter(
+    (ob) => !(typeof ob.tag === 'string' && dialerTags.has(ob.tag.trim()))
+  );
+  const primaryCandidate =
+    exitProxies.find((ob) => String(ob.tag || '').toLowerCase() === 'proxy') ||
+    exitProxies[0] ||
+    validProxies[0] ||
+    outbounds.find((ob) => isFragmentFreedom(ob) && isValidProbeOutbound(ob));
+
+  if (!primaryCandidate) return '';
+
+  // Keep primary outbound first, plus any helper/dialer outbounds (fragment, upstream proxy, etc.)
+  const helperOutbounds = outbounds.filter((ob) => {
+    if (ob === primaryCandidate) return false;
+    const proto = String(ob.protocol || '').toLowerCase();
+    if (proto === 'wireguard' || proto === 'blackhole' || proto === 'dns' || proto === 'loopback') {
+      return false;
+    }
+    const tag = typeof ob.tag === 'string' ? ob.tag.trim() : '';
+    if (tag && dialerTags.has(tag)) return true;
+    return proxyProtocols.has(proto) && isValidProbeOutbound(ob);
+  });
+
+  const keptList = [primaryCandidate, ...helperOutbounds];
+  const keptTags = new Set(
+    keptList
+      .map((ob) => (typeof ob.tag === 'string' ? ob.tag.trim() : ''))
+      .filter(Boolean)
+  );
+
+  // Preserve valid static dns.hosts mappings from Gaming/CDN JSONs while using safe probe servers
+  const customDns =
+    custom.dns && typeof custom.dns === 'object'
+      ? (custom.dns as Record<string, unknown>)
+      : null;
+  const cleanHosts: Record<string, unknown> = {};
+  if (customDns?.hosts && typeof customDns.hosts === 'object' && !Array.isArray(customDns.hosts)) {
+    for (const [k, v] of Object.entries(customDns.hosts as Record<string, unknown>)) {
+      if (typeof v === 'string' && v.trim()) {
+        cleanHosts[k] = v.trim();
+      } else if (Array.isArray(v) && v.every((x) => typeof x === 'string')) {
+        cleanHosts[k] = v;
+      }
+    }
+  }
+
+  return JSON.stringify({
+    log: {loglevel: 'none'},
+    dns: {
+      ...(Object.keys(cleanHosts).length > 0 ? {hosts: cleanHosts} : {}),
+      servers: ['localhost', '1.1.1.1'],
+      queryStrategy: settings.preferIpv6 ? 'UseIP' : 'UseIPv4',
+    },
+    outbounds: keptList.map((ob) => cloneProbeOutbound(ob, keptTags)),
+  });
+}
+
 export function buildXrayProbeJson(cfg: VpnConfig, settings: V2raySettings): string {
+  if (cfg.category === 'json') {
+    try {
+      return buildJsonProbeConfig(cfg, settings);
+    } catch {
+      return '';
+    }
+  }
   if (cfg.category !== 'v2ray') return '';
   try {
     const outbound = buildOutboundFromUri(cfg, settings, true);
     return JSON.stringify({
       log: {loglevel: 'none'},
       dns: {
-        servers: ['1.1.1.1'],
+        servers: ['localhost', '1.1.1.1'],
         queryStrategy: settings.preferIpv6 ? 'UseIP' : 'UseIPv4',
       },
       outbounds: [outbound],
