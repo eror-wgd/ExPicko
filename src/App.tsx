@@ -54,6 +54,12 @@ function readStorage<T>(key: string, fallback: T): T {
   }
 }
 
+function writeStorage(key: string, value: unknown): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {}
+}
+
 function getCurrentWeekKey(): string {
   const now = new Date();
   const sunday = new Date(now);
@@ -238,24 +244,24 @@ function AppContent() {
   // Persist to localStorage (debounce configs write so Ping All / batch updates never freeze the WebView thread)
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      localStorage.setItem('expicko_configs', JSON.stringify(configs));
+      writeStorage('expicko_configs', configs);
     }, 350);
     return () => window.clearTimeout(timer);
   }, [configs]);
   useEffect(() => {
-    localStorage.setItem('expicko_subs', JSON.stringify(subscriptions));
+    writeStorage('expicko_subs', subscriptions);
   }, [subscriptions]);
   useEffect(() => {
-    localStorage.setItem('expicko_selected_id', JSON.stringify(selectedConfigId));
+    writeStorage('expicko_selected_id', selectedConfigId);
   }, [selectedConfigId]);
   useEffect(() => {
-    localStorage.setItem('expicko_protocol', JSON.stringify(protocolFilter));
+    writeStorage('expicko_protocol', protocolFilter);
   }, [protocolFilter]);
   useEffect(() => {
-    localStorage.setItem('expicko_theme', JSON.stringify(themeId));
+    writeStorage('expicko_theme', themeId);
   }, [themeId]);
   useEffect(() => {
-    localStorage.setItem('expicko_app_icon', JSON.stringify(appIconId));
+    writeStorage('expicko_app_icon', appIconId);
     const iconMeta = getAppIconOption(appIconId);
     const favicon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
     if (favicon) favicon.href = iconMeta.src;
@@ -263,20 +269,20 @@ function AppContent() {
     if (appleIcon) appleIcon.href = iconMeta.src;
   }, [appIconId]);
   useEffect(() => {
-    localStorage.setItem('expicko_dark', JSON.stringify(darkMode));
+    writeStorage('expicko_dark', darkMode);
   }, [darkMode]);
   useEffect(() => {
-    localStorage.setItem('expicko_lang', JSON.stringify(lang));
+    writeStorage('expicko_lang', lang);
   }, [lang]);
   useEffect(() => {
-    localStorage.setItem('expicko_v2ray_settings', JSON.stringify(v2raySettings));
+    writeStorage('expicko_v2ray_settings', v2raySettings);
   }, [v2raySettings]);
   useEffect(() => {
-    localStorage.setItem('expicko_country_order', JSON.stringify(countryOrder));
+    writeStorage('expicko_country_order', countryOrder);
   }, [countryOrder]);
   useEffect(() => {
-    localStorage.setItem('expicko_weekly_key', JSON.stringify(weeklyData.weekKey));
-    localStorage.setItem('expicko_weekly_seconds', JSON.stringify(weeklyData.seconds));
+    writeStorage('expicko_weekly_key', weeklyData.weekKey);
+    writeStorage('expicko_weekly_seconds', weeklyData.seconds);
   }, [weeklyData]);
 
   // Sync dark class, RTL direction, and live CSS variables for BOTH Light and Dark mode themes

@@ -199,112 +199,7 @@ class MainActivity : AppCompatActivity() {
             insets
         }
 
-        val assetLoader = WebViewAssetLoader.Builder()
-            .addPathHandler("/", object : WebViewAssetLoader.PathHandler {
-                override fun handle(path: String): WebResourceResponse? {
-                    val clean = path.trimStart('/').ifEmpty { "index.html" }
-                    val target = "www/$clean"
-                    val stream = try {
-                        assets.open(target)
-                    } catch (_: Exception) {
-                        if (!clean.contains('.')) {
-                            try {
-                                assets.open("www/index.html")
-                            } catch (_: Exception) {
-                                return null
-                            }
-                        } else {
-                            return null
-                        }
-                    }
-                    val mime = when {
-                        clean.endsWith(".js") || clean.endsWith(".mjs") -> "application/javascript"
-                        clean.endsWith(".css") -> "text/css"
-                        clean.endsWith(".html") -> "text/html"
-                        clean.endsWith(".json") -> "application/json"
-                        clean.endsWith(".webmanifest") -> "application/manifest+json"
-                        clean.endsWith(".png") -> "image/png"
-                        clean.endsWith(".jpg") || clean.endsWith(".jpeg") -> "image/jpeg"
-                        clean.endsWith(".svg") -> "image/svg+xml"
-                        clean.endsWith(".woff2") -> "font/woff2"
-                        else -> "application/octet-stream"
-                    }
-                    return WebResourceResponse(mime, "UTF-8", stream)
-                }
-            })
-            .build()
-
-        webView.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            databaseEnabled = true
-            allowFileAccess = false
-            allowContentAccess = true
-            cacheMode = WebSettings.LOAD_DEFAULT
-            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-        }
-
-        webView.addJavascriptInterface(NativeBridge(this), "ExPickoNative")
-
-        webView.webViewClient = object : WebViewClient() {
-            override fun shouldInterceptRequest(
-                view: WebView?,
-                request: WebResourceRequest
-            ): WebResourceResponse? {
-                return assetLoader.shouldInterceptRequest(request.url)
-            }
-
-            override fun onPageFinished(view: WebView?, url: String?) {
-                super.onPageFinished(view, url)
-                pushSafeAreaToWebView()
-            }
-
-            override fun shouldOverrideUrlLoading(
-                view: WebView?,
-                request: WebResourceRequest
-            ): Boolean {
-                val urlStr = request.url?.toString() ?: return false
-                if (urlStr.startsWith("https://appassets.androidplatform.net/")) {
-                    return false
-                }
-                if (urlStr.startsWith("https://") || urlStr.startsWith("http://") || urlStr.startsWith("tg://")) {
-                    openExternalUrl(urlStr)
-                    return true
-                }
-                return false
-            }
-
-            override fun onRenderProcessGone(
-                view: WebView?,
-                detail: RenderProcessGoneDetail?
-            ): Boolean {
-                if (!isDestroyed && !isFinishing) {
-                    try {
-                        webView.loadUrl("https://appassets.androidplatform.net/index.html")
-                    } catch (_: Throwable) {
-                    }
-                }
-                return true
-            }
-        }
-
-        webView.webChromeClient = object : WebChromeClient() {
-            override fun onShowFileChooser(
-                webView: WebView?,
-                filePathCallback: ValueCallback<Array<Uri>>,
-                fileChooserParams: FileChooserParams
-            ): Boolean {
-                fileUploadCallback?.onReceiveValue(null)
-                fileUploadCallback = filePathCallback
-                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "*/*"
-                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                }
-                fileChooserLauncher.launch(intent)
-                return true
-            }
-        }
+        configureWebView(webView)
 
         cachedVpnStateJson = VpnStateHolder.readFallbackSnapshotJson(this)
         val stateReceiver = object : BroadcastReceiver() {
@@ -356,6 +251,141 @@ class MainActivity : AppCompatActivity() {
         })
 
         webView.loadUrl("https://appassets.androidplatform.net/index.html")
+    }
+
+    private val assetLoader by lazy {
+        WebViewAssetLoader.Builder()
+            .addPathHandler("/", object : WebViewAssetLoader.PathHandler {
+                override fun handle(path: String): WebResourceResponse? {
+                    val clean = path.trimStart('/').ifEmpty { "index.html" }
+                    val target = "www/$clean"
+                    val stream = try {
+                        assets.open(target)
+                    } catch (_: Exception) {
+                        if (!clean.contains('.')) {
+                            try {
+                                assets.open("www/index.html")
+                            } catch (_: Exception) {
+                                return null
+                            }
+                        } else {
+                            return null
+                        }
+                    }
+                    val mime = when {
+                        clean.endsWith(".js") || clean.endsWith(".mjs") -> "application/javascript"
+                        clean.endsWith(".css") -> "text/css"
+                        clean.endsWith(".html") -> "text/html"
+                        clean.endsWith(".json") -> "application/json"
+                        clean.endsWith(".webmanifest") -> "application/manifest+json"
+                        clean.endsWith(".png") -> "image/png"
+                        clean.endsWith(".jpg") || clean.endsWith(".jpeg") -> "image/jpeg"
+                        clean.endsWith(".svg") -> "image/svg+xml"
+                        clean.endsWith(".woff2") -> "font/woff2"
+                        else -> "application/octet-stream"
+                    }
+                    return WebResourceResponse(mime, "UTF-8", stream)
+                }
+            })
+            .build()
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun configureWebView(wv: WebView) {
+        wv.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            allowFileAccess = false
+            allowContentAccess = true
+            cacheMode = WebSettings.LOAD_DEFAULT
+            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        }
+
+        wv.addJavascriptInterface(NativeBridge(this), "ExPickoNative")
+
+        wv.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest
+            ): WebResourceResponse? {
+                return assetLoader.shouldInterceptRequest(request.url)
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                pushSafeAreaToWebView()
+            }
+
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest
+            ): Boolean {
+                val urlStr = request.url?.toString() ?: return false
+                if (urlStr.startsWith("https://appassets.androidplatform.net/")) {
+                    return false
+                }
+                if (urlStr.startsWith("https://") || urlStr.startsWith("http://") || urlStr.startsWith("tg://")) {
+                    openExternalUrl(urlStr)
+                    return true
+                }
+                return false
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?
+            ): Boolean {
+                if (isDestroyed || isFinishing) return true
+                runOnUiThread {
+                    if (isDestroyed || isFinishing) return@runOnUiThread
+                    try {
+                        rootContainer.removeAllViews()
+                        try {
+                            (view ?: webView).destroy()
+                        } catch (_: Throwable) {
+                        }
+                        val fresh = WebView(this@MainActivity)
+                        webView = fresh
+                        rootContainer.addView(
+                            fresh,
+                            FrameLayout.LayoutParams(
+                                FrameLayout.LayoutParams.MATCH_PARENT,
+                                FrameLayout.LayoutParams.MATCH_PARENT
+                            )
+                        )
+                        configureWebView(fresh)
+                        fresh.loadUrl("https://appassets.androidplatform.net/index.html")
+                    } catch (_: Throwable) {
+                    }
+                }
+                return true
+            }
+        }
+
+        wv.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>,
+                fileChooserParams: FileChooserParams
+            ): Boolean {
+                fileUploadCallback?.onReceiveValue(null)
+                fileUploadCallback = filePathCallback
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                }
+                return try {
+                    fileChooserLauncher.launch(intent)
+                    true
+                } catch (_: Throwable) {
+                    fileUploadCallback?.onReceiveValue(null)
+                    fileUploadCallback = null
+                    false
+                }
+            }
+        }
     }
 
     private fun safeEvalJs(script: String) {

@@ -585,14 +585,21 @@ export function SettingsScreen({
                       onClick={() => {
                         const val = textInput.trim();
                         if (!val) return;
-                        if (
-                          dialog.key === 'vpnMtu' ||
-                          dialog.key === 'socksPort' ||
-                          dialog.key === 'httpPort'
-                        ) {
+                        if (dialog.key === 'vpnMtu') {
                           const num = parseInt(val, 10);
-                          if (!Number.isNaN(num) && num > 0) {
-                            onUpdateV2ray({...v2raySettings, [dialog.key]: num});
+                          if (!Number.isNaN(num)) {
+                            onUpdateV2ray({
+                              ...v2raySettings,
+                              vpnMtu: Math.min(9000, Math.max(1280, num)),
+                            });
+                          }
+                        } else if (dialog.key === 'socksPort' || dialog.key === 'httpPort') {
+                          const num = parseInt(val, 10);
+                          if (!Number.isNaN(num)) {
+                            onUpdateV2ray({
+                              ...v2raySettings,
+                              [dialog.key]: Math.min(65535, Math.max(1024, num)),
+                            });
                           }
                         } else {
                           onUpdateV2ray({...v2raySettings, [dialog.key]: val});

@@ -331,12 +331,19 @@ export function ServerListScreen({
               <span className="font-semibold" style={{color: theme.accent}}>
                 {cfg.protocol}
               </span>
-              {!cfg.secret && cfg.host && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="truncate max-w-[140px] font-mono-num">{cfg.host}</span>
-                </>
-              )}
+              {!cfg.secret &&
+                cfg.host &&
+                !(
+                  isConnected &&
+                  (cfg.protocol === 'DNS' ||
+                    cfg.protocol === 'DoH' ||
+                    cfg.protocol === 'WireGuard')
+                ) && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="truncate max-w-[140px] font-mono-num">{cfg.host}</span>
+                  </>
+                )}
               {cfg.secret && (
                 <>
                   <span aria-hidden="true">·</span>

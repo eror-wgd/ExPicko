@@ -142,28 +142,15 @@ object NetworkProbe {
                         wgDnsArg.ifEmpty { listOf("9.9.9.9") }
                     }
 
-                    var realDelay = -1L
-                    if (rawConf.isNotBlank() && WireGuardManager.hasValidPeer(rawConf)) {
-                        val probeJson = try {
-                            WireGuardManager.buildProbeJson(rawConf)
-                        } catch (_: Throwable) {
-                            ""
-                        }
-                        if (probeJson.isNotBlank()) {
-                            ensureXrayInit(context)
-                            synchronized(xrayMeasureLock) {
-                                realDelay = try {
-                                    Libv2ray.measureOutboundDelay(probeJson, "https://www.gstatic.com/generate_204")
-                                } catch (_: Throwable) {
-                                    -1L
-                                }
-                            }
-                        }
+                    val wgRtt = if (rawConf.isNotBlank() && WireGuardManager.hasValidPeer(rawConf)) {
+                        WireGuardHandshakeProbe.pingPeer(rawConf, 1400)
+                    } else {
+                        null
                     }
 
-                    if (realDelay > 0L) {
+                    if (wgRtt != null && wgRtt > 0L) {
                         out.put("ok", true)
-                        out.put("latencyMs", realDelay)
+                        out.put("latencyMs", wgRtt)
                         out.put("usedDnsFallback", false)
                     } else {
                         val parsedDns = dnsList.map { parseHostPort(it, "9.9.9.9", 53) }
@@ -190,7 +177,7 @@ object NetworkProbe {
                     } else {
                         val probeJson = req.optString("xrayProbeJson", req.optString("xrayJson"))
                         var realDelay = -1L
-                        if (probeJson.isNotBlank()) {
+                        if (probeJson.isNotBlank() && isValidV2rayProbeJson(probeJson)) {
                             ensureXrayInit(context)
                             synchronized(xrayMeasureLock) {
                                 realDelay = try {
@@ -526,6 +513,48 @@ object NetworkProbe {
             }
         } catch (_: Throwable) {
             null
+        }
+    }
+
+    private fun isValidV2rayProbeJson(rawJson: String): Boolean {
+        return try {
+            val root = JSONObject(rawJson)
+            val outbounds = root.optJSONArray("outbounds") ?: return false
+            if (outbounds.length() == 0) return false
+            val first = outbounds.optJSONObject(0) ?: return false
+            val proto = first.optString("protocol").trim().lowercase()
+            val settings = first.optJSONObject("settings") ?: return false
+            when (proto) {
+                "vless", "vmess" -> {
+                    val vnext = settings.optJSONArray("vnext") ?: return false
+                    if (vnext.length() == 0) return false
+                    val node = vnext.optJSONObject(0) ?: return false
+                    val addr = node.optString("address").trim()
+                    val port = node.optInt("port", 0)
+                    val users = node.optJSONArray("users") ?: return false
+                    if (addr.isEmpty() || port !in 1..65535 || users.length() == 0) return false
+                    val user = users.optJSONObject(0) ?: return false
+                    if (user.optString("id").trim().isEmpty()) return false
+                }
+                "trojan" -> {
+                    val servers = settings.optJSONArray("servers") ?: return false
+                    if (servers.length() == 0) return false
+                    val srv = servers.optJSONObject(0) ?: return false
+                    val addr = srv.optString("address").trim()
+                    val port = srv.optInt("port", 0)
+                    val pass = srv.optString("password").trim()
+                    if (addr.isEmpty() || port !in 1..65535 || pass.isEmpty()) return false
+                }
+                else -> return false
+            }
+            val stream = first.optJSONObject("streamSettings")
+            if (stream != null && stream.optString("security").equals("reality", ignoreCase = true)) {
+                val reality = stream.optJSONObject("realitySettings") ?: return false
+                if (reality.optString("publicKey").trim().isEmpty()) return false
+            }
+            true
+        } catch (_: Throwable) {
+            false
         }
     }
 

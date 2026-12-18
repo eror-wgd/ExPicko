@@ -36,9 +36,11 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
 class ExPickoVpnService : VpnService() {
@@ -56,6 +58,33 @@ class ExPickoVpnService : VpnService() {
         private const val NOTIFICATION_ID = 1001
     }
 
+    private inner class ManagedWgTunnel : Tunnel {
+        @Volatile
+        var stoppedIntentionally: Boolean = false
+
+        override fun getName(): String = "expicko0"
+
+        override fun onStateChange(newState: Tunnel.State) {
+            if (newState == Tunnel.State.DOWN && activeWgTunnel === this && !stoppedIntentionally && wgGoActive) {
+                val tunnelRef = this
+                serviceScope.launch {
+                    engineMutex.withLock {
+                        if (activeWgTunnel === tunnelRef && !tunnelRef.stoppedIntentionally && wgGoActive) {
+                            wgGoActive = false
+                            activeWgTunnel = null
+                            stopAllEngines(emitDisconnected = true)
+                            try {
+                                stopForeground(STOP_FOREGROUND_REMOVE)
+                            } catch (_: Throwable) {
+                            }
+                            stopSelf()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val engineMutex = Mutex()
     private val engineLock = Any()
@@ -66,13 +95,15 @@ class ExPickoVpnService : VpnService() {
     private var tunPfd: ParcelFileDescriptor? = null
     private var coreController: CoreController? = null
     private var useHevTunActive = false
+    private var activeHevToken: Long = 0L
     private var dnsLoop: LocalDnsTunnelLoop? = null
     private var goBackend: GoBackend? = null
-    private var activeWgTunnel: Tunnel? = null
+    @Volatile
+    private var activeWgTunnel: ManagedWgTunnel? = null
     @Volatile
     private var wgGoActive = false
     @Volatile
-    private var intentionalStop = false
+    private var startingGoWireGuard = false
 
     private var currentConfigId: String? = null
     private var uiSyncReceiver: BroadcastReceiver? = null
@@ -150,13 +181,21 @@ class ExPickoVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        // Switching from ExPickoVpnService (Xray/DNS) to GoBackend$VpnService (official WireGuard)
+        // triggers onRevoke on ExPickoVpnService when GoBackend establishes its own TUN; ignore that handoff.
+        if (startingGoWireGuard || wgGoActive || activeWgTunnel != null) {
+            super.onRevoke()
+            return
+        }
         val opId = operationSeq.incrementAndGet()
         activeJob?.cancel()
         activeJob = serviceScope.launch {
             engineMutex.withLock {
-                stopAllEngines(emitDisconnected = true)
+                if (!startingGoWireGuard && !wgGoActive && activeWgTunnel == null) {
+                    stopAllEngines(emitDisconnected = true)
+                }
             }
-            if (operationSeq.get() == opId) {
+            if (operationSeq.get() == opId && !startingGoWireGuard && !wgGoActive) {
                 try {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                 } catch (_: Throwable) {
@@ -175,11 +214,55 @@ class ExPickoVpnService : VpnService() {
     override fun onDestroy() {
         operationSeq.incrementAndGet()
         activeJob?.cancel()
+        statsJob?.cancel()
+        statsJob = null
         uiSyncReceiver?.let {
             try { unregisterReceiver(it) } catch (_: Throwable) {}
             uiSyncReceiver = null
         }
-        stopAllEngines(emitDisconnected = true)
+
+        val deadDnsLoop = dnsLoop
+        dnsLoop = null
+        val deadWgTunnel = activeWgTunnel
+        val deadWgActive = wgGoActive
+        val deadBackend = goBackend
+        activeWgTunnel = null
+        wgGoActive = false
+        val deadHevTok = activeHevToken
+        val hadHev = useHevTunActive
+        activeHevToken = 0L
+        useHevTunActive = false
+        val deadCore = coreController
+        coreController = null
+        val deadTun = tunPfd
+        tunPfd = null
+
+        try { deadDnsLoop?.stop() } catch (_: Throwable) {}
+        VpnStateHolder.update(VpnSnapshot(status = "disconnected", configId = null))
+
+        val teardownExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "expicko-teardown").apply { isDaemon = true }
+        }
+        teardownExecutor.execute {
+            if (deadWgActive || deadWgTunnel != null) {
+                deadWgTunnel?.stoppedIntentionally = true
+                try {
+                    deadWgTunnel?.let { deadBackend?.setState(it, Tunnel.State.DOWN, null) }
+                } catch (_: Throwable) {
+                }
+            }
+            if (hadHev || deadHevTok != 0L) {
+                if (deadHevTok != 0L) {
+                    HevTProxyBridge.stop(deadHevTok)
+                } else {
+                    HevTProxyBridge.stop()
+                }
+                try { Thread.sleep(200) } catch (_: InterruptedException) {}
+            }
+            try { deadCore?.stopLoop() } catch (_: Throwable) {}
+            try { deadTun?.close() } catch (_: Throwable) {}
+        }
+        teardownExecutor.shutdown()
         super.onDestroy()
     }
 
@@ -303,12 +386,12 @@ class ExPickoVpnService : VpnService() {
         if (xrayJson.isBlank()) throw IllegalStateException("Empty Xray configuration")
 
         val mtu = settings.optInt("vpnMtu", 1400).coerceIn(1280, 9000)
-        val vpnDns = settings.optString("vpnDns", "9.9.9.9").trim().ifEmpty { "9.9.9.9" }
+        val preferIpv6 = settings.optBoolean("preferIpv6", false)
+        val vpnDns = sanitizeDnsIp(settings.optString("vpnDns", "9.9.9.9"), allowV6 = preferIpv6)
         val useHevTun = settings.optBoolean("useHevTun", true)
-        val socksPort = settings.optInt("socksPort", 10808)
+        val socksPort = settings.optInt("socksPort", 10808).coerceIn(1024, 65535)
         val hevLogLevel = settings.optString("hevTunLogLevel", "error")
-        val ifaceRaw = settings.optString("vpnInterfaceAddress", "10.10.14.x")
-        val tunIp = ifaceRaw.replace("x", "1").substringBefore("/").ifBlank { "10.10.14.1" }
+        val tunIp = sanitizeTunIpv4(settings.optString("vpnInterfaceAddress", "10.10.14.x"))
 
         NetworkProbe.ensureXrayInit(this)
         val controller = Libv2ray.newCoreController(object : CoreCallbackHandler {
@@ -326,7 +409,6 @@ class ExPickoVpnService : VpnService() {
             .addDnsServer(vpnDns)
             .addDisallowedApplication(packageName)
 
-        val preferIpv6 = settings.optBoolean("preferIpv6", false)
         if (preferIpv6) {
             builder.addAddress("fd00:10:10::1", 64)
             builder.addRoute("::", 0)
@@ -342,10 +424,11 @@ class ExPickoVpnService : VpnService() {
         if (useHevTun) {
             controller.startLoop(xrayJson, 0)
             val tproxyConf = File(filesDir, "tproxy.conf")
-            buildTproxyConfig(tproxyConf, mtu, tunIp, socksPort, hevLogLevel, preferIpv6)
-            HevTProxyBridge.start(tproxyConf.absolutePath, pfd.fd)
+            buildTproxyConfig(tproxyConf, mtu, tunIp, socksPort, hevLogLevel, true, preferIpv6)
+            activeHevToken = HevTProxyBridge.start(tproxyConf.absolutePath, pfd.fd)
             useHevTunActive = true
         } else {
+            activeHevToken = 0L
             useHevTunActive = false
             controller.startLoop(xrayJson, pfd.fd)
         }
@@ -467,13 +550,12 @@ $addrLines
     ) {
         val baseMtu = settings.optInt("vpnMtu", 1400).coerceIn(1280, 9000)
         val mtu = (tunMtuOverride?.let { minOf(baseMtu, it) } ?: baseMtu).coerceIn(1280, 9000)
-        val vpnDns = settings.optString("vpnDns", "9.9.9.9").trim().ifEmpty { "9.9.9.9" }
-        val socksPort = settings.optInt("socksPort", 10808)
-        val hevLogLevel = settings.optString("hevTunLogLevel", "error")
-        val ifaceRaw = settings.optString("vpnInterfaceAddress", "10.10.14.x")
-        val tunIp = ifaceRaw.replace("x", "1").substringBefore("/").ifBlank { "10.10.14.1" }
         val allowV4 = allowV4Override ?: true
         val allowV6 = allowV6Override ?: settings.optBoolean("preferIpv6", false)
+        val vpnDns = sanitizeDnsIp(settings.optString("vpnDns", "9.9.9.9"), allowV6 = allowV6)
+        val socksPort = settings.optInt("socksPort", 10808).coerceIn(1024, 65535)
+        val hevLogLevel = settings.optString("hevTunLogLevel", "error")
+        val tunIp = sanitizeTunIpv4(settings.optString("vpnInterfaceAddress", "10.10.14.x"))
 
         val builder = Builder()
             .setSession(name)
@@ -491,12 +573,17 @@ $addrLines
 
         val addedDns = LinkedHashSet<String>()
         for (rawDns in dnsServers) {
-            val host = NetworkProbe.parseHostPort(rawDns, "", 53).first.trim()
+            val host = NetworkProbe.parseHostPort(rawDns, "", 53).first
+                .trim()
+                .substringBefore("/")
+                .removePrefix("[")
+                .removeSuffix("]")
             if (host.isEmpty()) continue
-            val isV6 = host.contains(':')
-            if ((isV6 && allowV6) || (!isV6 && allowV4)) {
+            val isV4 = isValidIpv4Literal(host)
+            val isV6 = !isV4 && isValidIpv6Literal(host)
+            if ((isV6 && allowV6) || (isV4 && allowV4)) {
                 if (addedDns.add(host)) {
-                    builder.addDnsServer(host)
+                    try { builder.addDnsServer(host) } catch (_: Throwable) {}
                 }
             }
         }
@@ -515,8 +602,51 @@ $addrLines
 
         val tproxyConf = File(filesDir, "tproxy.conf")
         buildTproxyConfig(tproxyConf, mtu, tunIp, socksPort, hevLogLevel, allowV4, allowV6)
-        HevTProxyBridge.start(tproxyConf.absolutePath, pfd.fd)
+        activeHevToken = HevTProxyBridge.start(tproxyConf.absolutePath, pfd.fd)
         useHevTunActive = true
+    }
+
+    private fun isValidIpv4Literal(raw: String): Boolean {
+        val parts = raw.trim().split('.')
+        if (parts.size != 4) return false
+        return parts.all { p ->
+            val n = p.toIntOrNull()
+            n != null && n in 0..255 && p == n.toString()
+        }
+    }
+
+    private fun isValidIpv6Literal(raw: String): Boolean {
+        val clean = raw.trim().removePrefix("[").removeSuffix("]")
+        if (!clean.contains(':')) return false
+        if (!clean.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) {
+            return false
+        }
+        return try {
+            InetAddress.getByName(clean) is Inet6Address
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun sanitizeTunIpv4(raw: String?): String {
+        val candidate = raw.orEmpty().replace("x", "1").substringBefore("/").trim()
+        if (!isValidIpv4Literal(candidate)) return "10.10.14.1"
+        if (candidate.endsWith(".0") || candidate.endsWith(".255") || candidate == "0.0.0.0") {
+            return "10.10.14.1"
+        }
+        return candidate
+    }
+
+    private fun sanitizeDnsIp(raw: String?, allowV6: Boolean, fallbackV4: String = "9.9.9.9"): String {
+        val parsed = NetworkProbe.parseHostPort(raw.orEmpty(), "", 53).first
+            .trim()
+            .substringBefore("/")
+            .removePrefix("[")
+            .removeSuffix("]")
+        if (parsed.isEmpty()) return fallbackV4
+        if (isValidIpv4Literal(parsed)) return parsed
+        if (allowV6 && isValidIpv6Literal(parsed)) return parsed
+        return fallbackV4
     }
 
     private fun getOrCreateGoBackend(): GoBackend {
@@ -550,7 +680,7 @@ $addrLines
         // Gives official-WireGuard-app latency, throughput, and minimal CPU/heat.
         if (hasPeers && parsed.reserved == null) {
             var officialTunnelLive = false
-            var startedTunnel: Tunnel? = null
+            var startedTunnel: ManagedWgTunnel? = null
             val backend = getOrCreateGoBackend()
             try {
                 val officialText = WireGuardManager.buildOfficialConfigText(
@@ -559,33 +689,16 @@ $addrLines
                     fallbackDns = cleanDnsList
                 )
                 val wgConfig = Config.parse(ByteArrayInputStream(officialText.toByteArray(Charsets.UTF_8)))
-                val tunnel = object : Tunnel {
-                    override fun getName(): String = "expicko0"
-
-                    override fun onStateChange(newState: Tunnel.State) {
-                        if (newState == Tunnel.State.DOWN && wgGoActive && !intentionalStop) {
-                            serviceScope.launch {
-                                engineMutex.withLock {
-                                    if (wgGoActive && !intentionalStop) {
-                                        wgGoActive = false
-                                        activeWgTunnel = null
-                                        stopAllEngines(emitDisconnected = true)
-                                        try {
-                                            stopForeground(STOP_FOREGROUND_REMOVE)
-                                        } catch (_: Throwable) {
-                                        }
-                                        stopSelf()
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                intentionalStop = false
-                backend.setState(tunnel, Tunnel.State.UP, wgConfig)
+                val tunnel = ManagedWgTunnel()
                 activeWgTunnel = tunnel
-                wgGoActive = true
-                startedTunnel = tunnel
+                startingGoWireGuard = true
+                try {
+                    backend.setState(tunnel, Tunnel.State.UP, wgConfig)
+                    wgGoActive = true
+                    startedTunnel = tunnel
+                } finally {
+                    startingGoWireGuard = false
+                }
 
                 officialTunnelLive = probeActiveGoWireGuard(
                     opId = opId,
@@ -1118,17 +1231,19 @@ $addrLines
     }
 
     private fun stopGoWireGuardOnly() {
-        if (!wgGoActive && activeWgTunnel == null) return
-        intentionalStop = true
+        val tunnel = activeWgTunnel
+        if (!wgGoActive && tunnel == null) return
+        tunnel?.stoppedIntentionally = true
         try {
-            activeWgTunnel?.let { t ->
+            tunnel?.let { t ->
                 goBackend?.setState(t, Tunnel.State.DOWN, null)
             }
         } catch (_: Throwable) {
         } finally {
-            wgGoActive = false
-            activeWgTunnel = null
-            intentionalStop = false
+            if (activeWgTunnel === tunnel) {
+                wgGoActive = false
+                activeWgTunnel = null
+            }
         }
     }
 
@@ -1142,12 +1257,18 @@ $addrLines
             try { dnsLoop?.stop() } catch (_: Throwable) {}
             dnsLoop = null
 
+            val hevTok = activeHevToken
             val hadHev = useHevTunActive
-            if (hadHev) {
-                HevTProxyBridge.stop()
+            if (hadHev || hevTok != 0L) {
+                if (hevTok != 0L) {
+                    HevTProxyBridge.stop(hevTok)
+                } else {
+                    HevTProxyBridge.stop()
+                }
+                activeHevToken = 0L
                 useHevTunActive = false
                 try {
-                    Thread.sleep(150)
+                    Thread.sleep(200)
                 } catch (_: InterruptedException) {
                 }
             }
@@ -1247,8 +1368,10 @@ $addrLines
     }
 
     private object HevTProxyBridge {
+        private val lock = Any()
+        private val generation = AtomicLong(0L)
         @Volatile
-        private var isRunning = false
+        private var activeToken: Long = 0L
 
         private val serviceClass: Class<*>? by lazy {
             try {
@@ -1258,20 +1381,31 @@ $addrLines
             }
         }
 
-        fun start(configPath: String, fd: Int) {
-            val cls = serviceClass ?: throw IllegalStateException("hev-socks5-tunnel.aar missing")
-            if (isRunning) {
-                stop()
-                try { Thread.sleep(150) } catch (_: InterruptedException) {}
+        fun start(configPath: String, fd: Int): Long {
+            synchronized(lock) {
+                val cls = serviceClass ?: throw IllegalStateException("hev-socks5-tunnel.aar missing")
+                if (activeToken != 0L) {
+                    stopLocked()
+                    try { Thread.sleep(200) } catch (_: InterruptedException) {}
+                }
+                val method = cls.getDeclaredMethod("TProxyStartService", String::class.java, Int::class.javaPrimitiveType)
+                method.isAccessible = true
+                method.invoke(null, configPath, fd)
+                val token = generation.incrementAndGet()
+                activeToken = token
+                return token
             }
-            val method = cls.getDeclaredMethod("TProxyStartService", String::class.java, Int::class.javaPrimitiveType)
-            method.isAccessible = true
-            method.invoke(null, configPath, fd)
-            isRunning = true
         }
 
-        fun stop() {
-            if (!isRunning) return
+        fun stop(expectedToken: Long? = null) {
+            synchronized(lock) {
+                if (activeToken == 0L) return
+                if (expectedToken != null && activeToken != expectedToken) return
+                stopLocked()
+            }
+        }
+
+        private fun stopLocked() {
             try {
                 val cls = serviceClass ?: return
                 val method = cls.getDeclaredMethod("TProxyStopService")
@@ -1279,12 +1413,12 @@ $addrLines
                 method.invoke(null)
             } catch (_: Throwable) {
             } finally {
-                isRunning = false
+                activeToken = 0L
             }
         }
 
         fun stats(): LongArray? {
-            if (!isRunning) return null
+            if (activeToken == 0L) return null
             return try {
                 val cls = serviceClass ?: return null
                 val method = cls.getDeclaredMethod("TProxyGetStats")

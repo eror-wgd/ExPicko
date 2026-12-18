@@ -86,14 +86,40 @@ function buildStreamSettings(
   return stream;
 }
 
-function buildOutboundFromUri(cfg: VpnConfig, settings: V2raySettings): Record<string, unknown> {
+function isValidRealityPublicKey(rawPbk: string): boolean {
+  const clean = rawPbk.trim();
+  if (!clean) return false;
+  try {
+    const normalized = clean.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
+    const bin = atob(normalized + pad);
+    return bin.length === 32;
+  } catch {
+    return false;
+  }
+}
+
+function buildOutboundFromUri(
+  cfg: VpnConfig,
+  settings: V2raySettings,
+  isProbe = false
+): Record<string, unknown> {
   const raw = cfg.rawContent.trim();
+  const useMux = !isProbe && settings.muxEnabled;
 
   if (raw.startsWith('vless://')) {
     const u = new URL(raw);
     const params = u.searchParams;
-    const host = u.hostname.replace(/^\[|\]$/g, '');
+    const host = u.hostname.replace(/^\[|\]$/g, '').trim();
     const port = parseInt(u.port || '443', 10) || 443;
+    const id = decodeURIComponent(u.username || '').trim();
+    if (!host || !id || port < 1 || port > 65535) {
+      throw new Error('Invalid VLESS endpoint or UUID');
+    }
+    const sec = (params.get('security') || 'none').toLowerCase();
+    if (sec === 'reality' && isProbe && !isValidRealityPublicKey(params.get('pbk') || '')) {
+      throw new Error('Invalid Reality public key');
+    }
     const flow = params.get('flow') || '';
     return {
       tag: 'proxy',
@@ -105,7 +131,7 @@ function buildOutboundFromUri(cfg: VpnConfig, settings: V2raySettings): Record<s
             port,
             users: [
               {
-                id: decodeURIComponent(u.username),
+                id,
                 encryption: params.get('encryption') || 'none',
                 ...(flow ? {flow} : {}),
               },
@@ -114,7 +140,7 @@ function buildOutboundFromUri(cfg: VpnConfig, settings: V2raySettings): Record<s
         ],
       },
       streamSettings: buildStreamSettings(params, host, settings.allowInsecure),
-      mux: {enabled: settings.muxEnabled && !flow, concurrency: settings.muxEnabled ? 8 : -1},
+      mux: {enabled: useMux && !flow, concurrency: useMux && !flow ? 8 : -1},
     };
   }
 
@@ -122,8 +148,12 @@ function buildOutboundFromUri(cfg: VpnConfig, settings: V2raySettings): Record<s
     const u = new URL(raw);
     const params = u.searchParams;
     if (!params.has('security')) params.set('security', 'tls');
-    const host = u.hostname.replace(/^\[|\]$/g, '');
+    const host = u.hostname.replace(/^\[|\]$/g, '').trim();
     const port = parseInt(u.port || '443', 10) || 443;
+    const password = decodeURIComponent(u.username || '').trim();
+    if (!host || !password || port < 1 || port > 65535) {
+      throw new Error('Invalid Trojan endpoint or password');
+    }
     return {
       tag: 'proxy',
       protocol: 'trojan',
@@ -132,20 +162,24 @@ function buildOutboundFromUri(cfg: VpnConfig, settings: V2raySettings): Record<s
           {
             address: host,
             port,
-            password: decodeURIComponent(u.username),
+            password,
           },
         ],
       },
       streamSettings: buildStreamSettings(params, host, settings.allowInsecure),
-      mux: {enabled: settings.muxEnabled, concurrency: settings.muxEnabled ? 8 : -1},
+      mux: {enabled: useMux, concurrency: useMux ? 8 : -1},
     };
   }
 
   // VMess
   const jsonText = safeDecodeB64(raw.slice('vmess://'.length));
   const v = JSON.parse(jsonText) as Record<string, string | number>;
-  const host = String(v.add || '');
+  const host = String(v.add || '').trim();
   const port = typeof v.port === 'number' ? v.port : parseInt(String(v.port || '443'), 10) || 443;
+  const id = String(v.id || '').trim();
+  if (!host || !id || port < 1 || port > 65535) {
+    throw new Error('Invalid VMess endpoint or UUID');
+  }
   const params = new URLSearchParams();
   params.set('type', String(v.net || 'tcp'));
   if (v.tls) params.set('security', String(v.tls));
@@ -166,7 +200,7 @@ function buildOutboundFromUri(cfg: VpnConfig, settings: V2raySettings): Record<s
           port,
           users: [
             {
-              id: String(v.id || ''),
+              id,
               alterId: typeof v.aid === 'number' ? v.aid : parseInt(String(v.aid || '0'), 10) || 0,
               security: String(v.scy || 'auto'),
             },
@@ -175,7 +209,7 @@ function buildOutboundFromUri(cfg: VpnConfig, settings: V2raySettings): Record<s
       ],
     },
     streamSettings: buildStreamSettings(params, host, settings.allowInsecure),
-    mux: {enabled: settings.muxEnabled, concurrency: settings.muxEnabled ? 8 : -1},
+    mux: {enabled: useMux, concurrency: useMux ? 8 : -1},
   };
 }
 
@@ -482,9 +516,13 @@ export function buildXrayConfigJson(cfg: VpnConfig, settings: V2raySettings): st
 export function buildXrayProbeJson(cfg: VpnConfig, settings: V2raySettings): string {
   if (cfg.category !== 'v2ray') return '';
   try {
-    const outbound = buildOutboundFromUri(cfg, settings);
+    const outbound = buildOutboundFromUri(cfg, settings, true);
     return JSON.stringify({
       log: {loglevel: 'none'},
+      dns: {
+        servers: ['1.1.1.1'],
+        queryStrategy: settings.preferIpv6 ? 'UseIP' : 'UseIPv4',
+      },
       outbounds: [outbound],
     });
   } catch {

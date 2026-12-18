@@ -163,7 +163,7 @@ export function nativeStartVpn(cfg: VpnConfig, settings: V2raySettings): void {
       try {
         xrayJson = buildXrayConfigJson(cfg, settings);
       } catch {
-        xrayJson = cfg.rawContent || '';
+        xrayJson = '';
       }
     }
     const payload = {

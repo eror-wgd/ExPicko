@@ -3,6 +3,8 @@ package com.expicko.vpn
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 
 object WireGuardManager {
@@ -95,13 +97,8 @@ object WireGuardManager {
                     "privatekey" -> privateKey = value
                     "address" -> {
                         value.split(",").forEach { entry ->
-                            val item = entry.trim()
-                            if (item.isNotEmpty()) {
-                                val normalized = when {
-                                    item.contains('/') -> item
-                                    item.contains(':') -> "$item/128"
-                                    else -> "$item/32"
-                                }
+                            val normalized = normalizeCidrEntry(entry, isAllowedIp = false)
+                            if (normalized != null) {
                                 addresses.add(normalized)
                             }
                         }
@@ -129,8 +126,8 @@ object WireGuardManager {
                     "endpoint" -> peerEp = value
                     "allowedips" -> {
                         value.split(",").forEach { entry ->
-                            val item = entry.trim()
-                            if (item.isNotEmpty()) peerAllowed.add(item)
+                            val normalized = normalizeCidrEntry(entry, isAllowedIp = true)
+                            if (normalized != null) peerAllowed.add(normalized)
                         }
                     }
                     "persistentkeepalive" -> {
@@ -169,7 +166,7 @@ object WireGuardManager {
         val filteredDns = filterByAddressFamily(dnsServers, allowV4 = hasV4Addr, allowV6 = hasV6Addr)
 
         return ParsedWireGuard(
-            privateKey = privateKey,
+            privateKey = canonicalizeCurve25519Key(privateKey) ?: privateKey.trim(),
             addresses = finalAddresses,
             dnsServers = filteredDns,
             mtu = mtu,
@@ -178,15 +175,98 @@ object WireGuardManager {
         )
     }
 
-    private fun isValidCurve25519Key(rawKey: String): Boolean {
-        val clean = rawKey.trim()
-        if (clean.isEmpty()) return false
+    private fun isValidIpv4Literal(raw: String): Boolean {
+        val parts = raw.trim().split('.')
+        if (parts.size != 4) return false
+        return parts.all { p ->
+            val n = p.toIntOrNull()
+            n != null && n in 0..255 && p == n.toString()
+        }
+    }
+
+    private fun isValidIpv6Literal(raw: String): Boolean {
+        val clean = raw.trim().removePrefix("[").removeSuffix("]")
+        if (!clean.contains(':')) return false
+        if (!clean.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) {
+            return false
+        }
         return try {
-            val decoded = Base64.decode(clean, Base64.DEFAULT)
-            decoded.size == 32
+            InetAddress.getByName(clean) is Inet6Address
         } catch (_: Throwable) {
             false
         }
+    }
+
+    private fun normalizeCidrEntry(rawEntry: String, isAllowedIp: Boolean): String? {
+        val compact = rawEntry.replace("\\s+".toRegex(), "")
+        if (compact.isEmpty()) return null
+        val slashIdx = compact.indexOf('/')
+        val rawIp = (if (slashIdx >= 0) compact.substring(0, slashIdx) else compact)
+            .removePrefix("[")
+            .removeSuffix("]")
+        val rawPrefix = if (slashIdx >= 0) compact.substring(slashIdx + 1) else null
+
+        val isV4 = isValidIpv4Literal(rawIp)
+        val isV6 = !isV4 && isValidIpv6Literal(rawIp)
+        if (!isV4 && !isV6) return null
+
+        val maxPrefix = if (isV6) 128 else 32
+        val minPrefix = if (isAllowedIp) 0 else 1
+        val prefix = if (rawPrefix == null) {
+            maxPrefix
+        } else {
+            val parsed = rawPrefix.toIntOrNull() ?: return null
+            if (parsed !in minPrefix..maxPrefix) return null
+            parsed
+        }
+        return "$rawIp/$prefix"
+    }
+
+    private fun canonicalizeCurve25519Key(rawKey: String): String? {
+        val stripped = rawKey.trim().replace("\\s+".toRegex(), "")
+        if (stripped.isEmpty()) return null
+        val std = stripped.replace('-', '+').replace('_', '/')
+        val padLen = (4 - (std.length % 4)) % 4
+        val padded = if (padLen == 0) std else std + "=".repeat(padLen)
+        return try {
+            val decoded = Base64.decode(padded, Base64.DEFAULT)
+            if (decoded.size == 32) {
+                Base64.encodeToString(decoded, Base64.NO_WRAP)
+            } else {
+                null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun normalizeWgDnsLiteral(rawDns: String, allowV4: Boolean, allowV6: Boolean): String? {
+        val host = NetworkProbe.parseHostPort(rawDns, "", 53).first
+            .trim()
+            .substringBefore("/")
+            .removePrefix("[")
+            .removeSuffix("]")
+        if (host.isEmpty()) return null
+        if (isValidIpv4Literal(host)) {
+            return if (allowV4) host else null
+        }
+        if (isValidIpv6Literal(host)) {
+            return if (allowV6) host else null
+        }
+        return try {
+            val resolved = InetAddress.getAllByName(host)
+            for (addr in resolved) {
+                if (allowV4 && addr is Inet4Address) return addr.hostAddress
+                if (allowV6 && addr is Inet6Address) return addr.hostAddress
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun isValidCurve25519Key(rawKey: String): Boolean {
+        return canonicalizeCurve25519Key(rawKey) != null
     }
 
     fun hasValidPeer(rawConf: String): Boolean {
@@ -229,7 +309,8 @@ object WireGuardManager {
         fallbackDns: List<String> = listOf("9.9.9.9")
     ): String {
         val parsed = parseConf(rawConf)
-        if (!isValidCurve25519Key(parsed.privateKey) || parsed.peers.isEmpty()) {
+        val cleanPriv = canonicalizeCurve25519Key(parsed.privateKey)
+        if (cleanPriv == null || parsed.peers.isEmpty()) {
             throw IllegalStateException("WireGuard config missing PrivateKey or dialable Peer")
         }
 
@@ -238,26 +319,24 @@ object WireGuardManager {
 
         val effectiveAddrs = parsed.addresses
         val rawDnsHosts = extractDnsServers(rawConf, fallbackDns)
-            .map { NetworkProbe.parseHostPort(it, if (hasV6 && !hasV4) "2620:fe::fe" else "9.9.9.9", 53).first.trim() }
-            .filter { it.isNotEmpty() }
+            .mapNotNull { normalizeWgDnsLiteral(it, allowV4 = hasV4, allowV6 = hasV6) }
             .distinct()
-        val effectiveDns = filterByAddressFamily(rawDnsHosts, allowV4 = hasV4, allowV6 = hasV6)
-            .ifEmpty {
-                if (hasV6 && !hasV4) listOf("2620:fe::fe") else listOf("9.9.9.9")
-            }
+        val effectiveDns = rawDnsHosts.ifEmpty {
+            if (hasV6 && !hasV4) listOf("2620:fe::fe") else listOf("9.9.9.9")
+        }
 
         val sb = StringBuilder()
         sb.append("[Interface]\n")
-        sb.append("PrivateKey = ").append(parsed.privateKey.trim()).append('\n')
+        sb.append("PrivateKey = ").append(cleanPriv).append('\n')
         sb.append("Address = ").append(effectiveAddrs.joinToString(", ")).append('\n')
         sb.append("DNS = ").append(effectiveDns.joinToString(", ")).append('\n')
         sb.append("MTU = ").append(parsed.mtu.coerceIn(1280, 1420)).append('\n')
 
         for (peer in parsed.peers) {
-            if (!isValidCurve25519Key(peer.publicKey)) continue
+            val cleanPub = canonicalizeCurve25519Key(peer.publicKey) ?: continue
             val resolvedEndpoint = resolveEndpointIfDomain(peer.endpoint)
-            val (_, port) = NetworkProbe.parseHostPort(resolvedEndpoint, "", 0)
-            if (port !in 1..65535) continue
+            val (epHost, port) = NetworkProbe.parseHostPort(resolvedEndpoint, "", 0)
+            if (epHost.isBlank() || port !in 1..65535) continue
 
             val defaultAllowed = buildList {
                 if (hasV4) add("0.0.0.0/0")
@@ -268,9 +347,10 @@ object WireGuardManager {
                 .ifEmpty { defaultAllowed }
 
             sb.append("\n[Peer]\n")
-            sb.append("PublicKey = ").append(peer.publicKey.trim()).append('\n')
-            if (peer.presharedKey.isNotBlank() && isValidCurve25519Key(peer.presharedKey)) {
-                sb.append("PresharedKey = ").append(peer.presharedKey.trim()).append('\n')
+            sb.append("PublicKey = ").append(cleanPub).append('\n')
+            val cleanPsk = if (peer.presharedKey.isNotBlank()) canonicalizeCurve25519Key(peer.presharedKey) else null
+            if (cleanPsk != null) {
+                sb.append("PresharedKey = ").append(cleanPsk).append('\n')
             }
             sb.append("Endpoint = ").append(resolvedEndpoint).append('\n')
             sb.append("AllowedIPs = ").append(effectiveAllowed.joinToString(", ")).append('\n')
@@ -512,10 +592,11 @@ object WireGuardManager {
     }
 
     private fun resolveEndpointIfDomain(endpoint: String): String {
-        val (host, port) = NetworkProbe.parseHostPort(endpoint, "", 51820)
-        if (host.isBlank()) return endpoint
-        val isLiteralIp = host.matches(Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$")) || host.contains(":")
-        if (isLiteralIp) return endpoint
+        val (rawHost, port) = NetworkProbe.parseHostPort(endpoint, "", 51820)
+        val host = rawHost.trim().removePrefix("[").removeSuffix("]")
+        if (host.isBlank() || port !in 1..65535) return endpoint
+        if (isValidIpv4Literal(host)) return "$host:$port"
+        if (isValidIpv6Literal(host)) return "[$host]:$port"
         return try {
             val resolvedIp = InetAddress.getByName(host).hostAddress ?: return endpoint
             if (resolvedIp.contains(":")) "[$resolvedIp]:$port" else "$resolvedIp:$port"
