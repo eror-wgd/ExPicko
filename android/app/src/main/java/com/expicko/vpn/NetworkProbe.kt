@@ -1,7 +1,6 @@
 package com.expicko.vpn
 
 import android.content.Context
-import android.util.Base64
 import libv2ray.Libv2ray
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -162,68 +161,24 @@ object NetworkProbe {
                     }
                 }
                 category == "json" -> {
-                    val rawConf = req.optString("rawContent")
-                    if (rawConf.isNotBlank() && WireGuardHandshakeProbe.isWireGuardJson(rawConf)) {
-                        val wgRtt = WireGuardHandshakeProbe.pingJsonWireGuard(rawConf, 1500)
-                        val ok = wgRtt != null && wgRtt > 0L
-                        out.put("ok", ok)
-                        out.put("latencyMs", if (ok) wgRtt else JSONObject.NULL)
-                        out.put("usedDnsFallback", false)
-                    } else {
-                        val probeJson = req.optString("xrayProbeJson")
-                        if (probeJson.isBlank() || !isValidXrayProbeJson(probeJson)) {
-                            out.put("ok", false)
-                            out.put("latencyMs", JSONObject.NULL)
-                            out.put("usedDnsFallback", false)
-                        } else {
-                            val endpointInfo = extractProbeEndpointInfo(probeJson)
-                            val tcpPrecheckFailed = if (endpointInfo != null && endpointInfo.third) {
-                                pingTcp(endpointInfo.first, endpointInfo.second, 2200) == null
-                            } else {
-                                false
-                            }
-                            if (tcpPrecheckFailed) {
-                                out.put("ok", false)
-                                out.put("latencyMs", JSONObject.NULL)
-                                out.put("usedDnsFallback", false)
-                            } else {
-                                ensureXrayInit(context)
-                                var realDelay = -1L
-                                synchronized(xrayMeasureLock) {
-                                    realDelay = try {
-                                        Libv2ray.measureOutboundDelay(probeJson, "https://www.gstatic.com/generate_204")
-                                    } catch (_: Throwable) {
-                                        -1L
-                                    }
-                                }
-                                val ok = realDelay > 0L
-                                out.put("ok", ok)
-                                out.put("latencyMs", if (ok) realDelay else JSONObject.NULL)
-                                out.put("usedDnsFallback", false)
-                            }
-                        }
-                    }
+                    // Use direct TCP reachability for custom JSON configs to prevent Go measureOutboundDelay panics on WireGuard/FakeDNS/fragment JSONs
+                    val tcpMs = pingTcp(host, port.takeIf { it > 0 } ?: 443, 2500)
+                    out.put("ok", tcpMs != null)
+                    out.put("latencyMs", tcpMs ?: JSONObject.NULL)
+                    out.put("usedDnsFallback", false)
                 }
                 category == "v2ray" -> {
-                    val probeJson = req.optString("xrayProbeJson", req.optString("xrayJson"))
-                    if (probeJson.isBlank() || !isValidXrayProbeJson(probeJson)) {
+                    // TCP pre-check first: never spawn Go core for unreachable servers
+                    val tcpMs = pingTcp(host, port.takeIf { it > 0 } ?: 443, 2200)
+                    if (tcpMs == null) {
                         out.put("ok", false)
                         out.put("latencyMs", JSONObject.NULL)
                         out.put("usedDnsFallback", false)
                     } else {
-                        val endpointInfo = extractProbeEndpointInfo(probeJson)
-                        val useTcpPrecheck = endpointInfo?.third ?: true
-                        val precheckHost = endpointInfo?.first?.takeIf { it.isNotBlank() } ?: host
-                        val precheckPort = endpointInfo?.second?.takeIf { it in 1..65535 }
-                            ?: (port.takeIf { it > 0 } ?: 443)
-                        val tcpOk = !useTcpPrecheck || pingTcp(precheckHost, precheckPort, 2200) != null
-                        if (!tcpOk) {
-                            out.put("ok", false)
-                            out.put("latencyMs", JSONObject.NULL)
-                            out.put("usedDnsFallback", false)
-                        } else {
+                        val probeJson = req.optString("xrayProbeJson", req.optString("xrayJson"))
+                        var realDelay = -1L
+                        if (probeJson.isNotBlank() && isValidV2rayProbeJson(probeJson)) {
                             ensureXrayInit(context)
-                            var realDelay = -1L
                             synchronized(xrayMeasureLock) {
                                 realDelay = try {
                                     Libv2ray.measureOutboundDelay(probeJson, "https://www.gstatic.com/generate_204")
@@ -231,11 +186,11 @@ object NetworkProbe {
                                     -1L
                                 }
                             }
-                            val ok = realDelay > 0L
-                            out.put("ok", ok)
-                            out.put("latencyMs", if (ok) realDelay else JSONObject.NULL)
-                            out.put("usedDnsFallback", false)
                         }
+                        val finalMs = if (realDelay > 0L) realDelay else tcpMs
+                        out.put("ok", true)
+                        out.put("latencyMs", finalMs)
+                        out.put("usedDnsFallback", false)
                     }
                 }
                 else -> {
@@ -561,63 +516,7 @@ object NetworkProbe {
         }
     }
 
-    private fun isValidRealityPublicKey(raw: String): Boolean {
-        val clean = raw.replace("\\s".toRegex(), "")
-        if (clean.isEmpty()) return false
-        val normalized = clean.replace('-', '+').replace('_', '/')
-        val padded = when (normalized.length % 4) {
-            2 -> "$normalized=="
-            3 -> "$normalized="
-            else -> normalized
-        }
-        return try {
-            Base64.decode(padded, Base64.DEFAULT).size == 32
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
-    private fun extractProbeEndpointInfo(probeJson: String): Triple<String, Int, Boolean>? {
-        return try {
-            val root = JSONObject(probeJson)
-            val outbounds = root.optJSONArray("outbounds") ?: return null
-            if (outbounds.length() == 0) return null
-            val first = outbounds.optJSONObject(0) ?: return null
-            val proto = first.optString("protocol").trim().lowercase()
-            val settings = first.optJSONObject("settings") ?: return null
-
-            var host = ""
-            var port = 0
-            when (proto) {
-                "vless", "vmess" -> {
-                    val node = settings.optJSONArray("vnext")?.optJSONObject(0) ?: return null
-                    host = node.optString("address").trim()
-                    port = node.optInt("port", 0)
-                }
-                "trojan", "shadowsocks", "socks", "http" -> {
-                    val srv = settings.optJSONArray("servers")?.optJSONObject(0) ?: return null
-                    host = srv.optString("address").trim()
-                    port = srv.optInt("port", 0)
-                }
-                "freedom" -> {
-                    return Triple("", 0, false)
-                }
-                else -> return null
-            }
-
-            val stream = first.optJSONObject("streamSettings")
-            val dialerProxy = stream?.optJSONObject("sockopt")?.optString("dialerProxy")?.trim().orEmpty()
-            val network = stream?.optString("network")?.trim()?.lowercase().orEmpty()
-            val isUdpTransport = network in setOf("kcp", "mkcp", "quic")
-            val isLoopback = host == "127.0.0.1" || host == "::1" || host.equals("localhost", ignoreCase = true)
-            val useTcpPrecheck = host.isNotBlank() && port in 1..65535 && !isLoopback && dialerProxy.isEmpty() && !isUdpTransport
-            Triple(host, port, useTcpPrecheck)
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    private fun isValidXrayProbeJson(rawJson: String): Boolean {
+    private fun isValidV2rayProbeJson(rawJson: String): Boolean {
         return try {
             val root = JSONObject(rawJson)
             val outbounds = root.optJSONArray("outbounds") ?: return false
@@ -646,36 +545,12 @@ object NetworkProbe {
                     val pass = srv.optString("password").trim()
                     if (addr.isEmpty() || port !in 1..65535 || pass.isEmpty()) return false
                 }
-                "shadowsocks" -> {
-                    val servers = settings.optJSONArray("servers") ?: return false
-                    if (servers.length() == 0) return false
-                    val srv = servers.optJSONObject(0) ?: return false
-                    val addr = srv.optString("address").trim()
-                    val port = srv.optInt("port", 0)
-                    val method = srv.optString("method").trim()
-                    val pass = srv.optString("password").trim()
-                    if (addr.isEmpty() || port !in 1..65535 || method.isEmpty() || pass.isEmpty()) return false
-                }
-                "socks", "http" -> {
-                    val servers = settings.optJSONArray("servers") ?: return false
-                    if (servers.length() == 0) return false
-                    val srv = servers.optJSONObject(0) ?: return false
-                    val addr = srv.optString("address").trim()
-                    val port = srv.optInt("port", 0)
-                    if (addr.isEmpty() || port !in 1..65535) return false
-                }
-                "freedom" -> {
-                    val hasFrag = settings.optJSONObject("fragment") != null
-                    val noises = settings.optJSONArray("noises")
-                    val hasNoise = noises != null && noises.length() > 0
-                    if (!hasFrag && !hasNoise) return false
-                }
                 else -> return false
             }
             val stream = first.optJSONObject("streamSettings")
             if (stream != null && stream.optString("security").equals("reality", ignoreCase = true)) {
                 val reality = stream.optJSONObject("realitySettings") ?: return false
-                if (!isValidRealityPublicKey(reality.optString("publicKey"))) return false
+                if (reality.optString("publicKey").trim().isEmpty()) return false
             }
             true
         } catch (_: Throwable) {

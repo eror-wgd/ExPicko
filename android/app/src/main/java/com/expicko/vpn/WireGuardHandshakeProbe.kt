@@ -1,7 +1,6 @@
 package com.expicko.vpn
 
 import android.util.Base64
-import org.json.JSONObject
 import java.math.BigInteger
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -75,82 +74,6 @@ object WireGuardHandshakeProbe {
                     staticPub = staticPub,
                     peerPub = peerPub,
                     reserved = parsed.reserved
-                ) ?: continue
-
-                val rtt = sendAndAwaitHandshakeReply(targetAddr, port, packet, timeoutMs)
-                if (rtt != null) return rtt
-            }
-            null
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    private fun findWireGuardOutboundSettings(rawJson: String): JSONObject? {
-        return try {
-            val trimmed = rawJson.trim()
-            if (!trimmed.startsWith("{")) return null
-            val root = JSONObject(trimmed)
-            val outbounds = root.optJSONArray("outbounds")
-            if (outbounds != null) {
-                for (i in 0 until outbounds.length()) {
-                    val ob = outbounds.optJSONObject(i) ?: continue
-                    if (ob.optString("protocol").trim().equals("wireguard", ignoreCase = true)) {
-                        return ob.optJSONObject("settings")
-                    }
-                }
-            }
-            if (root.optString("protocol").trim().equals("wireguard", ignoreCase = true)) {
-                return root.optJSONObject("settings")
-            }
-            null
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    fun isWireGuardJson(rawJson: String): Boolean {
-        return findWireGuardOutboundSettings(rawJson) != null
-    }
-
-    fun pingJsonWireGuard(rawJson: String, timeoutMs: Int = 1500): Long? {
-        return try {
-            val settings = findWireGuardOutboundSettings(rawJson) ?: return null
-            val privStr = settings.optString("secretKey").ifBlank { settings.optString("privateKey") }
-            val privBytes = decodeKey32(privStr) ?: return null
-            val staticPub = x25519(privBytes, BASEPOINT)
-
-            val reservedArr = settings.optJSONArray("reserved")
-            val reserved = if (reservedArr != null && reservedArr.length() == 3) {
-                listOf(
-                    reservedArr.optInt(0, 0),
-                    reservedArr.optInt(1, 0),
-                    reservedArr.optInt(2, 0)
-                )
-            } else {
-                null
-            }
-
-            val peers = settings.optJSONArray("peers") ?: return null
-            for (i in 0 until peers.length()) {
-                val peer = peers.optJSONObject(i) ?: continue
-                val pubStr = peer.optString("publicKey").ifBlank { peer.optString("PublicKey") }
-                val peerPub = decodeKey32(pubStr) ?: continue
-                val endpoint = peer.optString("endpoint").ifBlank { peer.optString("Endpoint") }
-                val (rawHost, port) = NetworkProbe.parseHostPort(endpoint, "", 0)
-                if (rawHost.isBlank() || port !in 1..65535) continue
-
-                val targetAddr = try {
-                    InetAddress.getByName(rawHost)
-                } catch (_: Throwable) {
-                    null
-                } ?: continue
-
-                val packet = buildInitiationPacket(
-                    staticPriv = privBytes,
-                    staticPub = staticPub,
-                    peerPub = peerPub,
-                    reserved = reserved
                 ) ?: continue
 
                 val rtt = sendAndAwaitHandshakeReply(targetAddr, port, packet, timeoutMs)
@@ -275,19 +198,18 @@ object WireGuardHandshakeProbe {
     }
 
     private fun decodeKey32(raw: String): ByteArray? {
-        val clean = raw.replace("\\s".toRegex(), "")
+        val clean = raw.trim()
         if (clean.isEmpty()) return null
-        val normalized = clean.replace('-', '+').replace('_', '/')
-        val padded = when (normalized.length % 4) {
-            2 -> "$normalized=="
-            3 -> "$normalized="
-            else -> normalized
-        }
         return try {
-            val decoded = Base64.decode(padded, Base64.DEFAULT)
+            val decoded = Base64.decode(clean, Base64.DEFAULT)
             if (decoded.size == 32) decoded else null
         } catch (_: Throwable) {
-            null
+            try {
+                val decodedUrl = Base64.decode(clean, Base64.URL_SAFE)
+                if (decodedUrl.size == 32) decodedUrl else null
+            } catch (_: Throwable) {
+                null
+            }
         }
     }
 

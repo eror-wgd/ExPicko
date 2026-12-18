@@ -212,7 +212,7 @@ export async function nativePing(
   }
   try {
     let xrayProbeJson = '';
-    if (cfg.category === 'v2ray' || cfg.category === 'json') {
+    if (cfg.category === 'v2ray') {
       xrayProbeJson = buildXrayProbeJson(cfg, settings);
     }
     const dnsEndpoints = cfg.dns
@@ -228,7 +228,7 @@ export async function nativePing(
       category: cfg.category,
       host: cfg.host,
       port: cfg.port,
-      rawContent: cfg.protocol === 'WireGuard' || cfg.category === 'json' ? cfg.rawContent : '',
+      rawContent: cfg.protocol === 'WireGuard' ? cfg.rawContent : '',
       dohUrl: cfg.dohUrl || cfg.rawContent,
       dnsPrimary: cfg.dns?.primary || '',
       dnsSecondary: cfg.dns?.secondary || '',
